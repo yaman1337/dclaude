@@ -18,6 +18,7 @@ export interface JoinEvent {
   kind: "join" | "rebind";
   session: Session;
   previousSessionId?: string;
+  restored?: boolean;
 }
 
 export interface RegistryOptions {
@@ -25,8 +26,13 @@ export interface RegistryOptions {
   echoTtlMs?: number;
 }
 
+export interface PersistedHook extends HookHello {
+  offset?: number;
+}
+
 export interface RegistrySnapshot {
   threads: Record<string, string>;
+  hooks?: PersistedHook[];
 }
 
 interface Injected {
@@ -50,6 +56,8 @@ export class Registry {
   private readonly sessionByConn = new Map<string, string>();
   private readonly sessionByThread = new Map<string, string>();
   private readonly persisted = new Map<string, string>();
+  private readonly offsets = new Map<string, number>();
+  private readonly restored = new Set<number>();
   private readonly injected = new Map<string, Injected[]>();
 
   constructor(options: RegistryOptions = {}) {
@@ -62,16 +70,55 @@ export class Registry {
     for (const [sessionId, threadId] of Object.entries(snapshot.threads ?? {})) {
       if (typeof threadId === "string") registry.persisted.set(sessionId, threadId);
     }
+    for (const hook of Array.isArray(snapshot.hooks) ? snapshot.hooks : []) {
+      if (!isPersistedHook(hook)) continue;
+      const { offset, ...hello } = hook;
+      registry.hooks.set(hello.claudePid, hello);
+      registry.restored.add(hello.claudePid);
+      if (offset !== undefined) registry.offsets.set(hello.sessionId, offset);
+    }
     return registry;
   }
 
   toJSON(): RegistrySnapshot {
-    return { threads: Object.fromEntries(this.persisted) };
+    const hooks = [...this.hooks.values()].map((hello): PersistedHook => {
+      const offset = this.offsets.get(hello.sessionId);
+      return offset === undefined ? { ...hello } : { ...hello, offset };
+    });
+    return { threads: Object.fromEntries(this.persisted), hooks };
+  }
+
+  pruneHooks(isAlive: (pid: number) => boolean): HookHello[] {
+    const pruned: HookHello[] = [];
+    for (const [pid, hello] of this.hooks) {
+      if (this.sessionByPid.has(pid) || isAlive(pid)) continue;
+      this.hooks.delete(pid);
+      this.restored.delete(pid);
+      this.offsets.delete(hello.sessionId);
+      pruned.push(hello);
+    }
+    return pruned;
+  }
+
+  setOffset(sessionId: string, offset: number): void {
+    for (const hello of this.hooks.values()) {
+      if (hello.sessionId === sessionId) {
+        this.offsets.set(sessionId, offset);
+        return;
+      }
+    }
+  }
+
+  getOffset(sessionId: string): number | undefined {
+    return this.offsets.get(sessionId);
   }
 
   registerHook(hello: HookHello): JoinEvent | undefined {
     const pid = hello.claudePid;
+    const replaced = this.hooks.get(pid);
+    if (replaced && replaced.sessionId !== hello.sessionId) this.offsets.delete(replaced.sessionId);
     this.hooks.set(pid, { ...hello });
+    this.restored.delete(pid);
     const existingId = this.sessionByPid.get(pid);
     if (existingId === hello.sessionId) {
       const session = this.sessions.get(existingId);
@@ -104,8 +151,12 @@ export class Registry {
   removeBySession(sessionId: string): Session | undefined {
     const session = this.sessions.get(sessionId);
     for (const [pid, hello] of this.hooks) {
-      if (hello.sessionId === sessionId) this.hooks.delete(pid);
+      if (hello.sessionId === sessionId) {
+        this.hooks.delete(pid);
+        this.restored.delete(pid);
+      }
     }
+    this.offsets.delete(sessionId);
     if (session) this.dropSession(sessionId);
     return session;
   }
@@ -187,7 +238,7 @@ export class Registry {
     this.sessions.set(session.sessionId, session);
     this.sessionByPid.set(pid, session.sessionId);
     this.sessionByConn.set(connId, session.sessionId);
-    return { kind: "join", session };
+    return this.restored.delete(pid) ? { kind: "join", session, restored: true } : { kind: "join", session };
   }
 
   private dropSession(sessionId: string): void {
@@ -201,4 +252,16 @@ export class Registry {
     }
     this.injected.delete(sessionId);
   }
+}
+
+function isPersistedHook(value: unknown): value is PersistedHook {
+  if (typeof value !== "object" || value === null) return false;
+  const h = value as Record<string, unknown>;
+  return (
+    typeof h.sessionId === "string" &&
+    typeof h.transcriptPath === "string" &&
+    typeof h.cwd === "string" &&
+    Number.isInteger(h.claudePid) &&
+    (h.offset === undefined || (Number.isInteger(h.offset) && (h.offset as number) >= 0))
+  );
 }

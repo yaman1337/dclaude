@@ -1,12 +1,14 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { appendFileSync, copyFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { appendFileSync, copyFileSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Socket } from "bun";
+import type { RegistrySnapshot } from "../src/core/registry.ts";
 import { Bridge, NOT_CONNECTED_NOTICE, type BridgeDeps } from "../src/daemon/bridge.ts";
 import type { ButtonEvent, DiscordPort, SendPayload, ThreadMessageEvent } from "../src/daemon/port.ts";
 import { permCustomId } from "../src/daemon/port.ts";
 import type { Payload } from "../src/daemon/sendQueue.ts";
 import { startSocketServer, type SocketServer } from "../src/daemon/socket.ts";
+import { Tailer } from "../src/daemon/tailer.ts";
 import type { Config } from "../src/shared/config.ts";
 import { encode, LineDecoder, type Message } from "../src/shared/protocol.ts";
 
@@ -119,8 +121,20 @@ const FAST: BridgeDeps = {
   queue: { maxPerWindow: 1000, windowMs: 10, retryBaseMs: 1 },
   pollIntervalMs: 20,
   endGraceMs: 30,
+  persistIntervalMs: 10,
+  isAlive: () => false,
   log: () => {},
 };
+
+const LIVE: BridgeDeps = { isAlive: (pid) => pid === process.pid };
+
+function persisted(): RegistrySnapshot {
+  return JSON.parse(readFileSync(join(config.stateDir, "sessions.json"), "utf8"));
+}
+
+function occurrences(text: string, needle: string): number {
+  return text.split(needle).length - 1;
+}
 
 async function startBridge(port: FakePort, deps: BridgeDeps = {}) {
   const bridge = new Bridge(config, port, { ...FAST, ...deps });
@@ -206,8 +220,10 @@ describe("Bridge", () => {
     expect(port.posts).toHaveLength(1);
     expect(port.posts[0]!.title).toStartWith("project · ");
     expect(port.posts[0]!.first.content).toBe("🟢 Session started in `project`");
-    const persisted = JSON.parse(readFileSync(join(config.stateDir, "sessions.json"), "utf8"));
-    expect(persisted).toEqual({ threads: { "sess-a": threadId } });
+    expect(persisted()).toMatchObject({
+      threads: { "sess-a": threadId },
+      hooks: [{ sessionId: "sess-a", transcriptPath: path, cwd: "/home/user/project", claudePid: 4001 }],
+    });
 
     await waitFor(() => port.text(threadId).includes("Hello from the channel"));
     const text = port.text(threadId);
@@ -437,5 +453,134 @@ describe("Bridge", () => {
     port.message(next, "to new session");
     await waitFor(() => client.received.length === 1);
     expect(client.received[0]).toMatchObject({ type: "inbound", content: "to new session" });
+  });
+
+  test("a fresh bridge restores a live session on channel hello alone and posts downtime lines once", async () => {
+    const path = transcript("a");
+    const first = new FakePort("first-");
+    const run1 = await startBridge(first);
+    const { threadId } = await joined(first, "sess-a", process.pid, path);
+    appendFileSync(path, assistantLine("before stop"));
+    await waitFor(() => first.text(threadId).includes("before stop"));
+    const half = assistantLine("split across restart");
+    appendFileSync(path, half.slice(0, 20));
+    await Bun.sleep(60);
+    await run1.stop();
+    const sizeBeforePartial = statSync(path).size - 20;
+    expect(persisted().hooks).toEqual([
+      { sessionId: "sess-a", transcriptPath: path, cwd: "/home/user/project", claudePid: process.pid, offset: sizeBeforePartial },
+    ]);
+
+    appendFileSync(path, half.slice(20));
+    appendFileSync(path, assistantLine("during downtime"));
+    const second = new FakePort("second-");
+    await startBridge(second, LIVE);
+    await channel(process.pid);
+    await waitFor(() => second.text(threadId).includes("during downtime"));
+    appendFileSync(path, assistantLine("after restart"));
+    await waitFor(() => second.text(threadId).includes("after restart"));
+    await Bun.sleep(60);
+
+    const text = second.text(threadId);
+    expect(second.posts).toHaveLength(0);
+    expect(second.sends.every((s) => s.threadId === threadId)).toBe(true);
+    expect(text).toStartWith("🟢 Bridge reconnected");
+    expect(text).not.toContain("Session resumed");
+    expect(text).not.toContain("before stop");
+    expect(text).not.toContain("Please list the files");
+    expect(occurrences(text, "split across restart")).toBe(1);
+    expect(occurrences(text, "during downtime")).toBe(1);
+    expect(occurrences(text, "after restart")).toBe(1);
+  });
+
+  test("a fresh bridge prunes sessions whose claude pid is dead", async () => {
+    const path = transcript("a");
+    const first = new FakePort("first-");
+    const run1 = await startBridge(first);
+    const { threadId } = await joined(first, "sess-a", process.pid, path);
+    await waitFor(() => first.text(threadId).includes("Hello from the channel"));
+    await run1.stop();
+    expect(persisted().hooks).toHaveLength(1);
+
+    const second = new FakePort("second-");
+    await startBridge(second);
+    expect(persisted()).toEqual({ threads: { "sess-a": threadId }, hooks: [] });
+    await channel(process.pid);
+    appendFileSync(path, assistantLine("unseen"));
+    await Bun.sleep(100);
+    expect(second.posts).toHaveLength(0);
+    expect(second.sends).toHaveLength(0);
+  });
+
+  test("session end leaves no restorable entry", async () => {
+    const path = transcript("a");
+    const first = new FakePort("first-");
+    const run1 = await startBridge(first);
+    const { threadId } = await joined(first, "sess-a", process.pid, path);
+    await waitFor(() => first.text(threadId).includes("Hello from the channel"));
+    await hookEnd("sess-a");
+    await waitFor(() => first.text(threadId).includes("🔴 Session ended"));
+    expect(persisted().hooks).toEqual([]);
+    await run1.stop();
+    expect(persisted()).toEqual({ threads: { "sess-a": threadId }, hooks: [] });
+
+    const second = new FakePort("second-");
+    await startBridge(second, LIVE);
+    await channel(process.pid);
+    await Bun.sleep(100);
+    expect(second.posts).toHaveLength(0);
+    expect(second.sends).toHaveLength(0);
+  });
+
+  test("a channel that reconnects after its tailer stopped mirrors lines written while disconnected", async () => {
+    const port = new FakePort();
+    await startBridge(port);
+    const path = transcript("a");
+    const { client, threadId } = await joined(port, "sess-a", 4001, path);
+    await waitFor(() => port.text(threadId).includes("Hello from the channel"));
+    client.socket.end();
+    await waitFor(() => port.text(threadId).includes("🔌 Session disconnected"));
+
+    appendFileSync(path, assistantLine("while disconnected"));
+    await Bun.sleep(60);
+    await channel(4001);
+    await waitFor(() => port.text(threadId).includes("while disconnected"));
+    await Bun.sleep(60);
+    const text = port.text(threadId);
+    expect(text).toContain("🟢 Session resumed");
+    expect(occurrences(text, "while disconnected")).toBe(1);
+    expect(occurrences(text, "Hello from the channel")).toBe(1);
+    expect(port.posts).toHaveLength(1);
+  });
+});
+
+describe("Tailer offsets", () => {
+  async function collect(path: string, from: number): Promise<{ t: Tailer; lines: string[] }> {
+    const lines: string[] = [];
+    const t = new Tailer(path, (l) => lines.push(l), { from, pollIntervalMs: 20 });
+    cleanups.push(() => t.stop());
+    await t.start();
+    return { t, lines };
+  }
+
+  test("a numeric start resumes at that byte and lineEnd excludes a buffered partial line", async () => {
+    const path = join(dir, "t.jsonl");
+    writeFileSync(path, "aé\nbb\ncc");
+    const { t, lines } = await collect(path, 4);
+    expect(lines).toEqual(["bb"]);
+    expect(t.lineEnd).toBe(7);
+    expect(t.position).toBe(9);
+    appendFileSync(path, "\n");
+    await waitFor(() => lines.length === 2);
+    expect(lines).toEqual(["bb", "cc"]);
+    expect(t.lineEnd).toBe(10);
+  });
+
+  test("a numeric start past the end of a shrunken file resets to 0", async () => {
+    const path = join(dir, "t.jsonl");
+    writeFileSync(path, "x\n");
+    const { t, lines } = await collect(path, 100);
+    expect(lines).toEqual(["x"]);
+    expect(t.lineEnd).toBe(2);
   });
 });

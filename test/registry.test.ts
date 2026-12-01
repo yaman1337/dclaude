@@ -123,12 +123,87 @@ describe("threads", () => {
     r.channelHello("c1", 100);
     r.setThread("s1", "t1");
     const snapshot = JSON.parse(JSON.stringify(r));
-    expect(snapshot).toEqual({ threads: { s1: "t1" } });
+    expect(snapshot).toEqual({ threads: { s1: "t1" }, hooks: [hook("s1", 100)] });
     const restored = Registry.fromJSON(snapshot);
     expect(restored.getPersistedThread("s1")).toBe("t1");
     expect(restored.getPersistedThread("s2")).toBeUndefined();
     expect(restored.list()).toHaveLength(0);
     expect(restored.toJSON()).toEqual(snapshot);
+  });
+});
+
+describe("restore", () => {
+  test("loads the legacy threads-only shape", () => {
+    const r = Registry.fromJSON({ threads: { s1: "t1" } });
+    expect(r.getPersistedThread("s1")).toBe("t1");
+    expect(r.channelHello("c1", 100)).toBeUndefined();
+    expect(r.toJSON()).toEqual({ threads: { s1: "t1" }, hooks: [] });
+  });
+
+  test("persists hook halves with their offset and rejoins on channel hello alone", () => {
+    const r = new Registry();
+    r.registerHook(hook("s1", 100));
+    r.channelHello("c1", 100);
+    r.setThread("s1", "t1");
+    r.setOffset("s1", 42);
+    const snapshot = JSON.parse(JSON.stringify(r));
+    expect(snapshot.hooks).toEqual([{ ...hook("s1", 100), offset: 42 }]);
+
+    const restored = Registry.fromJSON(snapshot);
+    expect(restored.getOffset("s1")).toBe(42);
+    const event = restored.channelHello("c2", 100);
+    expect(event).toMatchObject({ kind: "join", restored: true, session: { sessionId: "s1", channelConnId: "c2" } });
+    restored.removeByConn("c2");
+    expect(restored.channelHello("c3", 100)?.restored).toBeUndefined();
+  });
+
+  test("a fresh SessionStart clears the restored flag", () => {
+    const r = Registry.fromJSON({ threads: {}, hooks: [hook("s1", 100)] });
+    r.registerHook(hook("s1", 100));
+    expect(r.channelHello("c1", 100)?.restored).toBeUndefined();
+  });
+
+  test("pruneHooks drops dead pids but keeps their thread bindings", () => {
+    const r = Registry.fromJSON({
+      threads: { s1: "t1", s2: "t2" },
+      hooks: [{ ...hook("s1", 100), offset: 5 }, { ...hook("s2", 200), offset: 7 }],
+    });
+    const pruned = r.pruneHooks((pid) => pid === 200);
+    expect(pruned).toEqual([hook("s1", 100)]);
+    expect(r.getOffset("s1")).toBeUndefined();
+    expect(r.getOffset("s2")).toBe(7);
+    expect(r.getPersistedThread("s1")).toBe("t1");
+    expect(r.channelHello("c1", 100)).toBeUndefined();
+    expect(r.channelHello("c2", 200)?.session.sessionId).toBe("s2");
+  });
+
+  test("malformed hook entries are ignored", () => {
+    const snapshot = { threads: {}, hooks: [{ sessionId: "s1" }, { ...hook("s2", 200), offset: -1 }, null] };
+    const r = Registry.fromJSON(snapshot as never);
+    expect(r.toJSON().hooks).toEqual([]);
+  });
+
+  test("offsets need a hook half and go away with the session", () => {
+    const r = new Registry();
+    r.setOffset("s1", 10);
+    expect(r.getOffset("s1")).toBeUndefined();
+    r.registerHook(hook("s1", 100));
+    r.setOffset("s1", 10);
+    expect(r.getOffset("s1")).toBe(10);
+    r.removeBySession("s1");
+    expect(r.getOffset("s1")).toBeUndefined();
+    expect(r.toJSON().hooks).toEqual([]);
+    r.setOffset("s1", 20);
+    expect(r.getOffset("s1")).toBeUndefined();
+  });
+
+  test("a new session on the same pid drops the old offset", () => {
+    const r = new Registry();
+    r.registerHook(hook("s1", 100));
+    r.setOffset("s1", 10);
+    r.registerHook(hook("s2", 100));
+    expect(r.getOffset("s1")).toBeUndefined();
+    expect(r.toJSON().hooks).toEqual([hook("s2", 100)]);
   });
 });
 

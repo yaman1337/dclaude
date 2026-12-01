@@ -20,6 +20,9 @@ export interface BridgeDeps {
   permIdleTimeoutMs?: number;
   now?: () => number;
   log?: (msg: string) => void;
+  /** Liveness check for persisted Claude pids; dead ones are pruned at startup. */
+  isAlive?: (pid: number) => boolean;
+  persistIntervalMs?: number;
 }
 
 interface LiveSession {
@@ -44,6 +47,15 @@ export const NOT_CONNECTED_NOTICE = "⚠️ This session isn't connected; messag
 
 function defaultLog(msg: string): void {
   console.error(`${new Date().toISOString()} ${msg}`);
+}
+
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
 }
 
 function truncate(text: string, max: number): string {
@@ -72,6 +84,8 @@ export class Bridge {
   private readonly endGraceMs: number;
   private readonly noticeIntervalMs: number;
   private readonly permIdleTimeoutMs: number;
+  private readonly persistIntervalMs: number;
+  private persistTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly now: () => number;
   private readonly log: (msg: string) => void;
   private stopped = false;
@@ -86,9 +100,15 @@ export class Bridge {
     this.endGraceMs = deps.endGraceMs ?? 1500;
     this.noticeIntervalMs = deps.noticeIntervalMs ?? 60_000;
     this.permIdleTimeoutMs = deps.permIdleTimeoutMs ?? 10_000;
+    this.persistIntervalMs = deps.persistIntervalMs ?? 1000;
     this.now = deps.now ?? Date.now;
     this.log = deps.log ?? defaultLog;
     this.registry = Registry.fromJSON(this.loadSnapshot(), deps.registry);
+    const pruned = this.registry.pruneHooks(deps.isAlive ?? pidAlive);
+    if (pruned.length > 0) {
+      this.log(`pruned ${pruned.length} persisted session(s) whose claude pid is gone`);
+      this.persist();
+    }
     this.queue = new SendQueue((threadId, payload) => port.send(threadId, payload), {
       onDrop: (threadId, _payload, error, attempts) =>
         this.log(`dropped message for thread ${threadId} after ${attempts} attempts: ${String(error)}`),
@@ -116,6 +136,7 @@ export class Bridge {
       state.tailer?.stop();
     }
     this.live.clear();
+    if (this.persistTimer !== undefined) this.persist();
     await Promise.race([this.queue.idle(), Bun.sleep(idleTimeoutMs)]);
     await this.queue.stop();
   }
@@ -135,7 +156,14 @@ export class Bridge {
     }
   }
 
+  private schedulePersist(): void {
+    if (this.persistTimer !== undefined) return;
+    this.persistTimer = setTimeout(() => this.persist(), this.persistIntervalMs);
+  }
+
   private persist(): void {
+    clearTimeout(this.persistTimer);
+    this.persistTimer = undefined;
     try {
       mkdirSync(this.config.stateDir, { recursive: true, mode: 0o700 });
       const tmp = `${this.statePath}.${process.pid}.tmp`;
@@ -162,9 +190,11 @@ export class Bridge {
             claudePid: msg.claude_pid,
           }),
         );
+        this.persist();
         return;
       case "hook_session_end":
         this.registry.removeBySession(msg.session_id);
+        this.persist();
         this.end(msg.session_id, "🔴 Session ended");
         return;
       case "channel_hello":
@@ -202,13 +232,18 @@ export class Bridge {
     this.log(`session ${session.sessionId} joined (pid ${session.claudePid})`);
     const state: LiveSession = { sessionId: session.sessionId, ready: Promise.resolve(undefined) };
     this.live.set(session.sessionId, state);
-    state.ready = this.attach(state, session.cwd, session.transcriptPath).catch((err) => {
+    state.ready = this.attach(state, session.cwd, session.transcriptPath, event.restored === true).catch((err) => {
       this.log(`failed to attach session ${session.sessionId}: ${String(err)}`);
       return undefined;
     });
   }
 
-  private async attach(state: LiveSession, cwd: string, transcriptPath: string): Promise<string | undefined> {
+  private async attach(
+    state: LiveSession,
+    cwd: string,
+    transcriptPath: string,
+    restored: boolean,
+  ): Promise<string | undefined> {
     const { sessionId } = state;
     let threadId = this.registry.getPersistedThread(sessionId);
     const reused = threadId !== undefined;
@@ -223,13 +258,21 @@ export class Bridge {
     this.registry.setThread(sessionId, threadId);
     this.persist();
     if (this.live.get(sessionId) !== state || this.stopped) return threadId;
-    if (reused) this.queue.enqueue(threadId, { content: "🟢 Session resumed" });
+    if (reused) this.queue.enqueue(threadId, { content: restored ? "🟢 Bridge reconnected" : "🟢 Session resumed" });
     const thread = threadId;
-    const tailer = new Tailer(transcriptPath, (line) => this.onLine(sessionId, thread, line), {
-      from: reused ? "end" : "start",
-      pollIntervalMs: this.pollIntervalMs,
-      onError: (err) => this.log(`tailer for ${sessionId}: ${String(err)}`),
-    });
+    const tailer = new Tailer(
+      transcriptPath,
+      (line) => {
+        this.onLine(sessionId, thread, line);
+        this.registry.setOffset(sessionId, tailer.lineEnd);
+        this.schedulePersist();
+      },
+      {
+        from: reused ? (this.registry.getOffset(sessionId) ?? "end") : "start",
+        pollIntervalMs: this.pollIntervalMs,
+        onError: (err) => this.log(`tailer for ${sessionId}: ${String(err)}`),
+      },
+    );
     state.tailer = tailer;
     await tailer.start();
     return threadId;

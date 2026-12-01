@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "discord-bridge": {
+      "type": "stdio",
+      "command": "__BUN_PATH__",
+      "args": ["run", "__REPO_DIR__/src/channel/index.ts"],
+      "env": {
+        "MCP_PROTOCOL_NEGOTIATION": "legacy"
+      }
+    }
+  }
+}

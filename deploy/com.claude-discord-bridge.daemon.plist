@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Placeholders __BUN_PATH__, __REPO_DIR__ and __HOME__ are replaced with sed at install.
+  The Discord token is read from __REPO_DIR__/.env, which Bun loads from WorkingDirectory.
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.claude-discord-bridge.daemon</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>__BUN_PATH__</string>
+		<string>run</string>
+		<string>__REPO_DIR__/src/daemon/index.ts</string>
+	</array>
+	<key>WorkingDirectory</key>
+	<string>__REPO_DIR__</string>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>BRIDGE_STATE_DIR</key>
+		<string>__HOME__/.claude-discord-bridge</string>
+		<key>PATH</key>
+		<string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+	</dict>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+	<key>StandardOutPath</key>
+	<string>__HOME__/.claude-discord-bridge/daemon.log</string>
+	<key>StandardErrorPath</key>
+	<string>__HOME__/.claude-discord-bridge/daemon.log</string>
+</dict>
+</plist>

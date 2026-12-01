@@ -1,0 +1,365 @@
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { basename, join } from "node:path";
+import { Registry, type JoinEvent, type RegistryOptions, type RegistrySnapshot } from "../core/registry.ts";
+import { chunkText, neutralizeMentions, renderEvent, threadTitle } from "../core/render.ts";
+import { parseLine } from "../core/transcript.ts";
+import { isAllowed, type Config } from "../shared/config.ts";
+import { sanitizeMeta, type Message, type PermissionRequest } from "../shared/protocol.ts";
+import { parsePermCustomId, permCustomId, type ButtonEvent, type DiscordPort, type ThreadMessageEvent } from "./port.ts";
+import { SendQueue, type SendQueueOptions } from "./sendQueue.ts";
+import type { SocketHandlers, SocketServer } from "./socket.ts";
+import { Tailer } from "./tailer.ts";
+
+export interface BridgeDeps {
+  queue?: SendQueueOptions;
+  registry?: RegistryOptions;
+  pollIntervalMs?: number;
+  /** Delay before a session's tailer is stopped, so the final transcript lines still get mirrored. */
+  endGraceMs?: number;
+  noticeIntervalMs?: number;
+  permIdleTimeoutMs?: number;
+  now?: () => number;
+  log?: (msg: string) => void;
+}
+
+interface LiveSession {
+  sessionId: string;
+  ready: Promise<string | undefined>;
+  threadId?: string;
+  tailer?: Tailer;
+  ending?: { note: string; timer: ReturnType<typeof setTimeout> };
+}
+
+interface PendingPermission {
+  sessionId: string;
+  threadId: string;
+  messageId: string;
+}
+
+const DESCRIPTION_LIMIT = 300;
+const PREVIEW_LIMIT = 1200;
+const ZWSP = "​";
+
+export const NOT_CONNECTED_NOTICE = "⚠️ This session isn't connected; message not delivered.";
+
+function defaultLog(msg: string): void {
+  console.error(`${new Date().toISOString()} ${msg}`);
+}
+
+function truncate(text: string, max: number): string {
+  return text.length <= max ? text : `${text.slice(0, max - 1)}…`;
+}
+
+function permissionContent(req: PermissionRequest): string {
+  const tool = req.tool_name.replace(/`/g, "ˋ").replace(/\n/g, " ");
+  const preview = truncate(req.input_preview, PREVIEW_LIMIT).replace(/```/g, `\`${ZWSP}\`\``);
+  const lines = [`🔐 Permission needed: \`${tool}\``];
+  if (req.description.trim()) lines.push(truncate(req.description, DESCRIPTION_LIMIT));
+  if (preview.trim()) lines.push("```", preview, "```");
+  return neutralizeMentions(lines.join("\n"));
+}
+
+export class Bridge {
+  readonly registry: Registry;
+  readonly queue: SendQueue;
+  readonly socketHandlers: SocketHandlers;
+  private socket: Pick<SocketServer, "send"> | undefined;
+  private readonly live = new Map<string, LiveSession>();
+  private readonly pending = new Map<string, PendingPermission>();
+  private readonly noticeAt = new Map<string, number>();
+  private readonly statePath: string;
+  private readonly pollIntervalMs: number;
+  private readonly endGraceMs: number;
+  private readonly noticeIntervalMs: number;
+  private readonly permIdleTimeoutMs: number;
+  private readonly now: () => number;
+  private readonly log: (msg: string) => void;
+  private stopped = false;
+
+  constructor(
+    private readonly config: Config,
+    private readonly port: DiscordPort,
+    deps: BridgeDeps = {},
+  ) {
+    this.statePath = join(config.stateDir, "sessions.json");
+    this.pollIntervalMs = deps.pollIntervalMs ?? 1000;
+    this.endGraceMs = deps.endGraceMs ?? 1500;
+    this.noticeIntervalMs = deps.noticeIntervalMs ?? 60_000;
+    this.permIdleTimeoutMs = deps.permIdleTimeoutMs ?? 10_000;
+    this.now = deps.now ?? Date.now;
+    this.log = deps.log ?? defaultLog;
+    this.registry = Registry.fromJSON(this.loadSnapshot(), deps.registry);
+    this.queue = new SendQueue((threadId, payload) => port.send(threadId, payload), {
+      onDrop: (threadId, _payload, error, attempts) =>
+        this.log(`dropped message for thread ${threadId} after ${attempts} attempts: ${String(error)}`),
+      ...deps.queue,
+    });
+    this.socketHandlers = {
+      onMessage: (connId, msg) => this.onMessage(connId, msg),
+      onClose: (connId) => this.onClose(connId),
+      onError: (connId, error) => this.log(`socket ${connId}: ${error}`),
+    };
+    port.onThreadMessage((e) => this.onThreadMessage(e));
+    port.onButton((e) => {
+      this.onButton(e).catch((err) => this.log(`button handling failed: ${String(err)}`));
+    });
+  }
+
+  attachSocket(socket: Pick<SocketServer, "send">): void {
+    this.socket = socket;
+  }
+
+  async stop(idleTimeoutMs = 5000): Promise<void> {
+    this.stopped = true;
+    for (const state of this.live.values()) {
+      if (state.ending) clearTimeout(state.ending.timer);
+      state.tailer?.stop();
+    }
+    this.live.clear();
+    await Promise.race([this.queue.idle(), Bun.sleep(idleTimeoutMs)]);
+    await this.queue.stop();
+  }
+
+  private loadSnapshot(): RegistrySnapshot {
+    let raw: string;
+    try {
+      raw = readFileSync(this.statePath, "utf8");
+    } catch {
+      return { threads: {} };
+    }
+    try {
+      return JSON.parse(raw) as RegistrySnapshot;
+    } catch (err) {
+      this.log(`ignoring unreadable ${this.statePath}: ${String(err)}`);
+      return { threads: {} };
+    }
+  }
+
+  private persist(): void {
+    try {
+      mkdirSync(this.config.stateDir, { recursive: true, mode: 0o700 });
+      const tmp = `${this.statePath}.${process.pid}.tmp`;
+      writeFileSync(tmp, JSON.stringify(this.registry.toJSON(), null, 2) + "\n", { mode: 0o600 });
+      renameSync(tmp, this.statePath);
+    } catch (err) {
+      this.log(`failed to persist ${this.statePath}: ${String(err)}`);
+    }
+  }
+
+  private send(connId: string, msg: Message): boolean {
+    return this.socket?.send(connId, msg) ?? false;
+  }
+
+  private onMessage(connId: string, msg: Message): void {
+    if (this.stopped) return;
+    switch (msg.type) {
+      case "hook_session_start":
+        this.onJoin(
+          this.registry.registerHook({
+            sessionId: msg.session_id,
+            transcriptPath: msg.transcript_path,
+            cwd: msg.cwd,
+            claudePid: msg.claude_pid,
+          }),
+        );
+        return;
+      case "hook_session_end":
+        this.registry.removeBySession(msg.session_id);
+        this.end(msg.session_id, "🔴 Session ended");
+        return;
+      case "channel_hello":
+        this.onJoin(this.registry.channelHello(connId, msg.claude_pid));
+        return;
+      case "reply":
+        this.onReply(connId, msg.text).catch((err) => this.log(`reply failed: ${String(err)}`));
+        return;
+      case "permission_request":
+        this.onPermissionRequest(connId, msg).catch((err) => this.log(`permission request failed: ${String(err)}`));
+        return;
+      default:
+        this.log(`ignoring unexpected ${msg.type} from ${connId}`);
+    }
+  }
+
+  private onClose(connId: string): void {
+    const session = this.registry.removeByConn(connId);
+    if (session) this.end(session.sessionId, "🔌 Session disconnected");
+  }
+
+  private onJoin(event: JoinEvent | undefined): void {
+    if (!event) return;
+    if (event.previousSessionId !== undefined) this.end(event.previousSessionId, "🔴 Session ended");
+    const { session } = event;
+    const existing = this.live.get(session.sessionId);
+    if (existing) {
+      if (existing.ending) {
+        clearTimeout(existing.ending.timer);
+        existing.ending = undefined;
+      }
+      if (existing.threadId !== undefined) this.registry.setThread(session.sessionId, existing.threadId);
+      return;
+    }
+    this.log(`session ${session.sessionId} joined (pid ${session.claudePid})`);
+    const state: LiveSession = { sessionId: session.sessionId, ready: Promise.resolve(undefined) };
+    this.live.set(session.sessionId, state);
+    state.ready = this.attach(state, session.cwd, session.transcriptPath).catch((err) => {
+      this.log(`failed to attach session ${session.sessionId}: ${String(err)}`);
+      return undefined;
+    });
+  }
+
+  private async attach(state: LiveSession, cwd: string, transcriptPath: string): Promise<string | undefined> {
+    const { sessionId } = state;
+    let threadId = this.registry.getPersistedThread(sessionId);
+    const reused = threadId !== undefined;
+    if (threadId === undefined) {
+      const name = (basename(cwd) || cwd).replace(/`/g, "ˋ");
+      const post = await this.port.createPost(threadTitle(cwd, new Date(this.now())), {
+        content: neutralizeMentions(`🟢 Session started in \`${name}\``),
+      });
+      threadId = post.threadId;
+    }
+    state.threadId = threadId;
+    this.registry.setThread(sessionId, threadId);
+    this.persist();
+    if (this.live.get(sessionId) !== state || this.stopped) return threadId;
+    if (reused) this.queue.enqueue(threadId, { content: "🟢 Session resumed" });
+    const thread = threadId;
+    const tailer = new Tailer(transcriptPath, (line) => this.onLine(sessionId, thread, line), {
+      from: reused ? "end" : "start",
+      pollIntervalMs: this.pollIntervalMs,
+      onError: (err) => this.log(`tailer for ${sessionId}: ${String(err)}`),
+    });
+    state.tailer = tailer;
+    await tailer.start();
+    return threadId;
+  }
+
+  private onLine(sessionId: string, threadId: string, line: string): void {
+    for (const event of parseLine(line)) {
+      if (event.type === "user_prompt" && event.isChannel && this.registry.consumeEcho(sessionId, event.text)) continue;
+      for (const payload of renderEvent(event)) this.queue.enqueue(threadId, payload);
+    }
+  }
+
+  private end(sessionId: string, note: string): void {
+    const state = this.live.get(sessionId);
+    if (!state || state.ending) return;
+    this.log(`session ${sessionId}: ${note}`);
+    state.ending = { note, timer: setTimeout(() => void this.finalize(state, note), this.endGraceMs) };
+  }
+
+  private async finalize(state: LiveSession, note: string): Promise<void> {
+    if (this.live.get(state.sessionId) === state) this.live.delete(state.sessionId);
+    state.tailer?.stop();
+    const threadId = await state.ready;
+    state.tailer?.stop();
+    if (threadId !== undefined) this.queue.enqueue(threadId, { content: note });
+    for (const [requestId, p] of this.pending) {
+      if (p.sessionId !== state.sessionId) continue;
+      this.pending.delete(requestId);
+      await this.resolveButtons(p, "⌛ Expired");
+    }
+  }
+
+  private async threadFor(connId: string): Promise<{ sessionId: string; threadId: string } | undefined> {
+    const session = this.registry.getByConn(connId);
+    if (!session) {
+      this.log(`message from ${connId} with no joined session; dropped`);
+      return undefined;
+    }
+    const threadId = await this.live.get(session.sessionId)?.ready;
+    return threadId === undefined ? undefined : { sessionId: session.sessionId, threadId };
+  }
+
+  private async onReply(connId: string, text: string): Promise<void> {
+    const target = await this.threadFor(connId);
+    if (!target) return;
+    for (const content of chunkText(neutralizeMentions(`**🤖 Claude → you**\n${text}`))) {
+      this.queue.enqueue(target.threadId, { content });
+    }
+  }
+
+  private async onPermissionRequest(connId: string, req: PermissionRequest): Promise<void> {
+    const target = await this.threadFor(connId);
+    if (!target) return;
+    await Promise.race([this.queue.idle(), Bun.sleep(this.permIdleTimeoutMs)]);
+    const { messageId } = await this.port.send(target.threadId, {
+      content: permissionContent(req),
+      buttons: [
+        { customId: permCustomId(req.request_id, "allow"), label: "Allow", style: "success" },
+        { customId: permCustomId(req.request_id, "deny"), label: "Deny", style: "danger" },
+      ],
+    });
+    const pending: PendingPermission = { ...target, messageId };
+    const state = this.live.get(target.sessionId);
+    if (!state || state.ending || this.registry.getBySession(target.sessionId) === undefined) {
+      await this.resolveButtons(pending, "⌛ Expired");
+      return;
+    }
+    this.pending.set(req.request_id, pending);
+  }
+
+  private async resolveButtons(p: PendingPermission, label: string): Promise<void> {
+    try {
+      await this.port.editButtonsResolved(p.threadId, p.messageId, label);
+    } catch (err) {
+      this.log(`failed to resolve buttons on ${p.messageId}: ${String(err)}`);
+    }
+  }
+
+  private async onButton(e: ButtonEvent): Promise<void> {
+    const parsed = parsePermCustomId(e.customId);
+    if (!parsed) return;
+    if (!isAllowed(this.config, e.userId)) {
+      this.log(`ignoring button click from non-allowlisted user ${e.userId}`);
+      await e.ack("You're not allowed to answer this.", true);
+      return;
+    }
+    const p = this.pending.get(parsed.requestId);
+    if (!p) {
+      await e.ack("This request was already answered.", true);
+      return;
+    }
+    this.pending.delete(parsed.requestId);
+    const session = this.registry.getBySession(p.sessionId);
+    const delivered =
+      session !== undefined &&
+      this.send(session.channelConnId, {
+        type: "permission_verdict",
+        request_id: parsed.requestId,
+        behavior: parsed.behavior,
+      });
+    if (!delivered) {
+      await e.ack("This session isn't connected anymore.", true);
+      await this.resolveButtons(p, "⌛ Expired");
+      return;
+    }
+    await e.ack();
+    const who = neutralizeMentions(e.userName);
+    await this.resolveButtons(p, parsed.behavior === "allow" ? `✅ Allowed by ${who}` : `❌ Denied by ${who}`);
+  }
+
+  private onThreadMessage(e: ThreadMessageEvent): void {
+    if (this.stopped) return;
+    if (!isAllowed(this.config, e.userId)) {
+      this.log(`ignoring message from non-allowlisted user ${e.userId} in thread ${e.threadId}`);
+      return;
+    }
+    const session = this.registry.getByThread(e.threadId);
+    if (session) {
+      this.registry.markInjected(session.sessionId, e.text);
+      const delivered = this.send(session.channelConnId, {
+        type: "inbound",
+        content: e.text,
+        meta: sanitizeMeta({ user_id: e.userId, user_name: e.userName, thread_id: e.threadId }),
+      });
+      if (delivered) return;
+    }
+    const last = this.noticeAt.get(e.threadId);
+    const now = this.now();
+    if (last !== undefined && now - last < this.noticeIntervalMs) return;
+    this.noticeAt.set(e.threadId, now);
+    this.queue.enqueue(e.threadId, { content: NOT_CONNECTED_NOTICE });
+  }
+}

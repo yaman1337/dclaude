@@ -1,0 +1,441 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { appendFileSync, copyFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import type { Socket } from "bun";
+import { Bridge, NOT_CONNECTED_NOTICE, type BridgeDeps } from "../src/daemon/bridge.ts";
+import type { ButtonEvent, DiscordPort, SendPayload, ThreadMessageEvent } from "../src/daemon/port.ts";
+import { permCustomId } from "../src/daemon/port.ts";
+import type { Payload } from "../src/daemon/sendQueue.ts";
+import { startSocketServer, type SocketServer } from "../src/daemon/socket.ts";
+import type { Config } from "../src/shared/config.ts";
+import { encode, LineDecoder, type Message } from "../src/shared/protocol.ts";
+
+const FIXTURE = join(import.meta.dir, "fixtures", "transcript.jsonl");
+const ALLOWED = "111";
+const STRANGER = "999";
+
+async function waitFor(cond: () => boolean, timeoutMs = 3000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!cond()) {
+    if (Date.now() > deadline) throw new Error("waitFor timed out");
+    await Bun.sleep(5);
+  }
+}
+
+interface Ack {
+  text?: string;
+  ephemeral?: boolean;
+}
+
+class FakePort implements DiscordPort {
+  posts: { title: string; first: Payload; threadId: string }[] = [];
+  sends: { threadId: string; payload: SendPayload; messageId: string }[] = [];
+  edits: { threadId: string; messageId: string; label: string }[] = [];
+  archived: string[] = [];
+  private messageCb: ((e: ThreadMessageEvent) => void) | undefined;
+  private buttonCb: ((e: ButtonEvent) => void) | undefined;
+  private n = 0;
+
+  constructor(private readonly prefix = "t") {}
+
+  async createPost(title: string, first: Payload): Promise<{ threadId: string }> {
+    const threadId = `${this.prefix}${++this.n}`;
+    this.posts.push({ title, first, threadId });
+    return { threadId };
+  }
+  async send(threadId: string, payload: SendPayload): Promise<{ messageId: string }> {
+    const messageId = `m${++this.n}`;
+    this.sends.push({ threadId, payload, messageId });
+    return { messageId };
+  }
+  async editButtonsResolved(threadId: string, messageId: string, label: string): Promise<void> {
+    this.edits.push({ threadId, messageId, label });
+  }
+  onThreadMessage(cb: (e: ThreadMessageEvent) => void): void {
+    this.messageCb = cb;
+  }
+  onButton(cb: (e: ButtonEvent) => void): void {
+    this.buttonCb = cb;
+  }
+  async archive(threadId: string): Promise<void> {
+    this.archived.push(threadId);
+  }
+  async start(): Promise<void> {}
+  async stop(): Promise<void> {}
+
+  text(threadId: string): string {
+    return this.sends
+      .filter((s) => s.threadId === threadId)
+      .map((s) => s.payload.content ?? "")
+      .join("\n");
+  }
+  message(threadId: string, text: string, userId = ALLOWED): void {
+    this.messageCb?.({ threadId, parentId: "forum", userId, userName: "alice", text, messageId: `u${++this.n}` });
+  }
+  click(threadId: string, messageId: string, customId: string, userId = ALLOWED): Ack[] {
+    const acks: Ack[] = [];
+    this.buttonCb?.({
+      threadId,
+      messageId,
+      userId,
+      userName: "alice",
+      customId,
+      ack: async (text, ephemeral) => {
+        acks.push({ text, ephemeral });
+      },
+    });
+    return acks;
+  }
+}
+
+interface Client {
+  socket: Socket<undefined>;
+  received: Message[];
+  send(msg: Message): void;
+}
+
+let dir: string;
+let config: Config;
+let cleanups: (() => void | Promise<void>)[];
+
+beforeEach(() => {
+  dir = mkdtempSync("/tmp/cdb-");
+  config = {
+    token: "x",
+    forumChannelId: "forum",
+    allowedUserIds: new Set([ALLOWED]),
+    stateDir: join(dir, "state"),
+    socketPath: join(dir, "state", "b.sock"),
+  };
+  cleanups = [];
+});
+
+afterEach(async () => {
+  for (const fn of cleanups.reverse()) await fn();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+const FAST: BridgeDeps = {
+  queue: { maxPerWindow: 1000, windowMs: 10, retryBaseMs: 1 },
+  pollIntervalMs: 20,
+  endGraceMs: 30,
+  log: () => {},
+};
+
+async function startBridge(port: FakePort, deps: BridgeDeps = {}) {
+  const bridge = new Bridge(config, port, { ...FAST, ...deps });
+  const server: SocketServer = await startSocketServer(config.socketPath, bridge.socketHandlers);
+  bridge.attachSocket(server);
+  let stopped = false;
+  const stop = async () => {
+    if (stopped) return;
+    stopped = true;
+    await bridge.stop(500);
+    server.stop();
+  };
+  cleanups.push(stop);
+  return { bridge, server, stop };
+}
+
+async function connect(): Promise<Client> {
+  const received: Message[] = [];
+  const decoder = new LineDecoder();
+  const socket = await Bun.connect({
+    unix: config.socketPath,
+    socket: {
+      data(_s, chunk) {
+        received.push(...decoder.push(chunk));
+      },
+    },
+  });
+  cleanups.push(() => void socket.end());
+  return { socket, received, send: (msg) => void socket.write(encode(msg)) };
+}
+
+async function hookStart(sessionId: string, pid: number, transcriptPath: string, cwd = "/home/user/project") {
+  const c = await connect();
+  c.send({ type: "hook_session_start", session_id: sessionId, transcript_path: transcriptPath, cwd, claude_pid: pid });
+  c.socket.end();
+}
+
+async function hookEnd(sessionId: string) {
+  const c = await connect();
+  c.send({ type: "hook_session_end", session_id: sessionId });
+  c.socket.end();
+}
+
+async function channel(pid: number): Promise<Client> {
+  const c = await connect();
+  c.send({ type: "channel_hello", claude_pid: pid });
+  return c;
+}
+
+function transcript(name: string): string {
+  const path = join(dir, `${name}.jsonl`);
+  copyFileSync(FIXTURE, path);
+  return path;
+}
+
+function userLine(content: string): string {
+  return JSON.stringify({ type: "user", isSidechain: false, message: { role: "user", content } }) + "\n";
+}
+
+function assistantLine(text: string): string {
+  return (
+    JSON.stringify({ type: "assistant", isSidechain: false, message: { role: "assistant", content: [{ type: "text", text }] } }) +
+    "\n"
+  );
+}
+
+async function joined(port: FakePort, sessionId: string, pid: number, path: string): Promise<{ client: Client; threadId: string }> {
+  const before = port.posts.length;
+  await hookStart(sessionId, pid, path);
+  const client = await channel(pid);
+  await waitFor(() => port.posts.length > before);
+  const threadId = port.posts[port.posts.length - 1]!.threadId;
+  return { client, threadId };
+}
+
+describe("Bridge", () => {
+  test("creates a post on join, persists it, and mirrors the transcript from the start", async () => {
+    const port = new FakePort();
+    await startBridge(port);
+    const path = transcript("a");
+    const { threadId } = await joined(port, "sess-a", 4001, path);
+
+    expect(port.posts).toHaveLength(1);
+    expect(port.posts[0]!.title).toStartWith("project · ");
+    expect(port.posts[0]!.first.content).toBe("🟢 Session started in `project`");
+    const persisted = JSON.parse(readFileSync(join(config.stateDir, "sessions.json"), "utf8"));
+    expect(persisted).toEqual({ threads: { "sess-a": threadId } });
+
+    await waitFor(() => port.text(threadId).includes("Hello from the channel"));
+    const text = port.text(threadId);
+    expect(text).toContain("**🧑 You**\nPlease list the files in the project.");
+    expect(text).toContain("**🤖 Claude**\nHere is a short placeholder answer.");
+    expect(text).toContain("**💬 You (Discord)**\nHello from the channel");
+
+    appendFileSync(path, assistantLine("appended later"));
+    await waitFor(() => port.text(threadId).includes("appended later"));
+    expect(port.posts).toHaveLength(1);
+  });
+
+  test("two concurrent sessions are isolated, whichever half arrives first", async () => {
+    const port = new FakePort();
+    await startBridge(port);
+    const pathA = transcript("a");
+    const pathB = transcript("b");
+
+    await hookStart("sess-a", 4001, pathA);
+    const clientA = await channel(4001);
+    const clientB = await channel(4002);
+    await hookStart("sess-b", 4002, pathB, "/work/other");
+    await waitFor(() => port.posts.length === 2);
+    const threadA = port.posts.find((p) => p.title.startsWith("project"))!.threadId;
+    const threadB = port.posts.find((p) => p.title.startsWith("other"))!.threadId;
+    expect(threadA).not.toBe(threadB);
+
+    await waitFor(() => port.text(threadA).includes("Hello from the channel") && port.text(threadB).includes("Hello from the channel"));
+    appendFileSync(pathA, assistantLine("only in A"));
+    appendFileSync(pathB, assistantLine("only in B"));
+    await waitFor(() => port.text(threadA).includes("only in A") && port.text(threadB).includes("only in B"));
+    expect(port.text(threadA)).not.toContain("only in B");
+    expect(port.text(threadB)).not.toContain("only in A");
+
+    port.message(threadB, "to B");
+    await waitFor(() => clientB.received.length > 0);
+    expect(clientB.received[0]).toMatchObject({ type: "inbound", content: "to B" });
+    expect(clientA.received).toHaveLength(0);
+  });
+
+  test("reuses the persisted thread in a fresh bridge and tails from the end", async () => {
+    const path = transcript("a");
+    const first = new FakePort("first-");
+    const run1 = await startBridge(first);
+    const { threadId } = await joined(first, "sess-a", 4001, path);
+    await waitFor(() => first.text(threadId).includes("Hello from the channel"));
+    await run1.stop();
+
+    const second = new FakePort("second-");
+    await startBridge(second);
+    await hookStart("sess-a", 4001, path);
+    await channel(4001);
+    await waitFor(() => second.text(threadId).includes("Session resumed"));
+    appendFileSync(path, assistantLine("after restart"));
+    await waitFor(() => second.text(threadId).includes("after restart"));
+
+    expect(second.posts).toHaveLength(0);
+    expect(second.sends.every((s) => s.threadId === threadId)).toBe(true);
+    expect(second.text(threadId)).not.toContain("Please list the files");
+  });
+
+  test("duplicate joins for one session create only one post", async () => {
+    const port = new FakePort();
+    await startBridge(port);
+    const path = transcript("a");
+    await hookStart("sess-a", 4001, path);
+    await channel(4001);
+    await channel(4001);
+    await hookStart("sess-a", 4001, path);
+    await waitFor(() => port.text("t1").includes("Hello from the channel"));
+    await Bun.sleep(50);
+    expect(port.posts).toHaveLength(1);
+  });
+
+  test("injects allowlisted thread messages and skips their transcript echo", async () => {
+    const port = new FakePort();
+    await startBridge(port);
+    const path = transcript("a");
+    const { client, threadId } = await joined(port, "sess-a", 4001, path);
+    await waitFor(() => port.text(threadId).includes("Hello from the channel"));
+
+    port.message(threadId, "  run   the tests ");
+    await waitFor(() => client.received.length === 1);
+    expect(client.received[0]).toEqual({
+      type: "inbound",
+      content: "  run   the tests ",
+      meta: { user_id: ALLOWED, user_name: "alice", thread_id: threadId },
+    });
+
+    appendFileSync(path, userLine('<channel source="discord" user_id="111">run the tests</channel>'));
+    appendFileSync(path, userLine('<channel source="discord">typed elsewhere</channel>'));
+    appendFileSync(path, assistantLine("sentinel"));
+    await waitFor(() => port.text(threadId).includes("sentinel"));
+    const text = port.text(threadId);
+    expect(text).not.toContain("run the tests");
+    expect(text).toContain("**💬 You (Discord)**\ntyped elsewhere");
+  });
+
+  test("ignores non-allowlisted messages and notifies once for threads without a live session", async () => {
+    const port = new FakePort();
+    await startBridge(port);
+    const path = transcript("a");
+    const { client, threadId } = await joined(port, "sess-a", 4001, path);
+    await waitFor(() => port.text(threadId).includes("Hello from the channel"));
+    const sendsBefore = port.sends.length;
+
+    port.message(threadId, "let me in", STRANGER);
+    port.message("orphan", "anyone there?", STRANGER);
+    await Bun.sleep(50);
+    expect(client.received).toHaveLength(0);
+    expect(port.sends.length).toBe(sendsBefore);
+
+    port.message("orphan", "anyone there?");
+    port.message("orphan", "hello?");
+    await waitFor(() => port.text("orphan").includes(NOT_CONNECTED_NOTICE));
+    await Bun.sleep(30);
+    expect(port.text("orphan").split(NOT_CONNECTED_NOTICE)).toHaveLength(2);
+  });
+
+  test("renders channel replies with a distinct prefix and neutralized mentions", async () => {
+    const port = new FakePort();
+    await startBridge(port);
+    const { client, threadId } = await joined(port, "sess-a", 4001, transcript("a"));
+    client.send({ type: "reply", text: "done @everyone <@123>" });
+    await waitFor(() => port.text(threadId).includes("Claude → you"));
+    expect(port.text(threadId)).toContain("**🤖 Claude → you**\ndone @​everyone <@​123>");
+  });
+
+  test("permission allow and deny round trip through buttons", async () => {
+    const port = new FakePort();
+    await startBridge(port);
+    const { client, threadId } = await joined(port, "sess-a", 4001, transcript("a"));
+
+    client.send({
+      type: "permission_request",
+      request_id: "r1",
+      tool_name: "Bash",
+      description: "Run the tests",
+      input_preview: "bun test @here",
+    });
+    await waitFor(() => port.sends.some((s) => s.payload.buttons));
+    const prompt = port.sends.find((s) => s.payload.buttons)!;
+    expect(prompt.threadId).toBe(threadId);
+    expect(prompt.payload.content).toBe("🔐 Permission needed: `Bash`\nRun the tests\n```\nbun test @​here\n```");
+    expect(prompt.payload.buttons).toEqual([
+      { customId: permCustomId("r1", "allow"), label: "Allow", style: "success" },
+      { customId: permCustomId("r1", "deny"), label: "Deny", style: "danger" },
+    ]);
+
+    const strangerAcks = port.click(threadId, prompt.messageId, permCustomId("r1", "allow"), STRANGER);
+    await waitFor(() => strangerAcks.length === 1);
+    expect(strangerAcks[0]!.ephemeral).toBe(true);
+    await Bun.sleep(20);
+    expect(client.received).toHaveLength(0);
+    expect(port.edits).toHaveLength(0);
+
+    const acks = port.click(threadId, prompt.messageId, permCustomId("r1", "allow"));
+    await waitFor(() => port.edits.length === 1);
+    expect(client.received).toEqual([{ type: "permission_verdict", request_id: "r1", behavior: "allow" }]);
+    expect(acks).toEqual([{ text: undefined, ephemeral: undefined }]);
+    expect(port.edits[0]).toEqual({ threadId, messageId: prompt.messageId, label: "✅ Allowed by alice" });
+
+    const late = port.click(threadId, prompt.messageId, permCustomId("r1", "deny"));
+    await waitFor(() => late.length === 1);
+    expect(late[0]).toEqual({ text: "This request was already answered.", ephemeral: true });
+    expect(client.received).toHaveLength(1);
+
+    client.send({ type: "permission_request", request_id: "r2", tool_name: "Write", description: "", input_preview: "" });
+    await waitFor(() => port.sends.filter((s) => s.payload.buttons).length === 2);
+    const second = port.sends.filter((s) => s.payload.buttons)[1]!;
+    port.click(threadId, second.messageId, permCustomId("r2", "deny"));
+    await waitFor(() => port.edits.length === 2);
+    expect(client.received[1]).toEqual({ type: "permission_verdict", request_id: "r2", behavior: "deny" });
+    expect(port.edits[1]).toEqual({ threadId, messageId: second.messageId, label: "❌ Denied by alice" });
+  });
+
+  test("session end posts a note, stops mirroring and expires pending prompts", async () => {
+    const port = new FakePort();
+    await startBridge(port);
+    const path = transcript("a");
+    const { client, threadId } = await joined(port, "sess-a", 4001, path);
+    await waitFor(() => port.text(threadId).includes("Hello from the channel"));
+
+    client.send({ type: "permission_request", request_id: "r1", tool_name: "Bash", description: "x", input_preview: "ls" });
+    await waitFor(() => port.sends.some((s) => s.payload.buttons));
+    const prompt = port.sends.find((s) => s.payload.buttons)!;
+
+    await hookEnd("sess-a");
+    await waitFor(() => port.text(threadId).includes("🔴 Session ended"));
+    await waitFor(() => port.edits.length === 1);
+    expect(port.edits[0]).toEqual({ threadId, messageId: prompt.messageId, label: "⌛ Expired" });
+    expect(port.archived).toHaveLength(0);
+
+    appendFileSync(path, assistantLine("after end"));
+    port.message(threadId, "still there?");
+    await waitFor(() => port.text(threadId).includes(NOT_CONNECTED_NOTICE));
+    await Bun.sleep(60);
+    expect(port.text(threadId)).not.toContain("after end");
+    expect(client.received).toHaveLength(0);
+  });
+
+  test("channel disconnect ends the session but hook connections closing do not", async () => {
+    const port = new FakePort();
+    await startBridge(port);
+    const { client, threadId } = await joined(port, "sess-a", 4001, transcript("a"));
+    await waitFor(() => port.text(threadId).includes("Hello from the channel"));
+
+    await hookStart("sess-a", 4001, join(dir, "a.jsonl"));
+    await Bun.sleep(60);
+    expect(port.text(threadId)).not.toContain("Session");
+
+    client.socket.end();
+    await waitFor(() => port.text(threadId).includes("🔌 Session disconnected"));
+  });
+
+  test("a rebind ends the previous session and opens a thread for the new one", async () => {
+    const port = new FakePort();
+    await startBridge(port);
+    const { client, threadId } = await joined(port, "sess-a", 4001, transcript("a"));
+    await waitFor(() => port.text(threadId).includes("Hello from the channel"));
+
+    await hookStart("sess-b", 4001, transcript("b"));
+    await waitFor(() => port.posts.length === 2);
+    const next = port.posts[1]!.threadId;
+    await waitFor(() => port.text(threadId).includes("🔴 Session ended"));
+
+    port.message(next, "to new session");
+    await waitFor(() => client.received.length === 1);
+    expect(client.received[0]).toMatchObject({ type: "inbound", content: "to new session" });
+  });
+});

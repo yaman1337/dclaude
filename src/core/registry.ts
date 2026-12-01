@@ -1,0 +1,204 @@
+export interface HookHello {
+  sessionId: string;
+  transcriptPath: string;
+  cwd: string;
+  claudePid: number;
+}
+
+export interface Session {
+  sessionId: string;
+  transcriptPath: string;
+  cwd: string;
+  claudePid: number;
+  channelConnId: string;
+  threadId?: string;
+}
+
+export interface JoinEvent {
+  kind: "join" | "rebind";
+  session: Session;
+  previousSessionId?: string;
+}
+
+export interface RegistryOptions {
+  now?: () => number;
+  echoTtlMs?: number;
+}
+
+export interface RegistrySnapshot {
+  threads: Record<string, string>;
+}
+
+interface Injected {
+  text: string;
+  at: number;
+}
+
+const DEFAULT_ECHO_TTL_MS = 60_000;
+
+export function normalizeText(text: string): string {
+  return text.trim().replace(/\s+/g, " ");
+}
+
+export class Registry {
+  private readonly now: () => number;
+  private readonly echoTtlMs: number;
+  private readonly hooks = new Map<number, HookHello>();
+  private readonly channels = new Map<number, string>();
+  private readonly sessions = new Map<string, Session>();
+  private readonly sessionByPid = new Map<number, string>();
+  private readonly sessionByConn = new Map<string, string>();
+  private readonly sessionByThread = new Map<string, string>();
+  private readonly persisted = new Map<string, string>();
+  private readonly injected = new Map<string, Injected[]>();
+
+  constructor(options: RegistryOptions = {}) {
+    this.now = options.now ?? Date.now;
+    this.echoTtlMs = options.echoTtlMs ?? DEFAULT_ECHO_TTL_MS;
+  }
+
+  static fromJSON(snapshot: RegistrySnapshot, options: RegistryOptions = {}): Registry {
+    const registry = new Registry(options);
+    for (const [sessionId, threadId] of Object.entries(snapshot.threads ?? {})) {
+      if (typeof threadId === "string") registry.persisted.set(sessionId, threadId);
+    }
+    return registry;
+  }
+
+  toJSON(): RegistrySnapshot {
+    return { threads: Object.fromEntries(this.persisted) };
+  }
+
+  registerHook(hello: HookHello): JoinEvent | undefined {
+    const pid = hello.claudePid;
+    this.hooks.set(pid, { ...hello });
+    const existingId = this.sessionByPid.get(pid);
+    if (existingId === hello.sessionId) {
+      const session = this.sessions.get(existingId);
+      if (session) {
+        session.transcriptPath = hello.transcriptPath;
+        session.cwd = hello.cwd;
+      }
+      return undefined;
+    }
+    if (existingId !== undefined) this.dropSession(existingId);
+    const event = this.tryJoin(pid);
+    if (event && existingId !== undefined) {
+      event.kind = "rebind";
+      event.previousSessionId = existingId;
+    }
+    return event;
+  }
+
+  channelHello(connId: string, claudePid: number): JoinEvent | undefined {
+    const previousConn = this.channels.get(claudePid);
+    if (previousConn !== undefined && previousConn !== connId) {
+      const sessionId = this.sessionByConn.get(previousConn);
+      if (sessionId !== undefined) this.dropSession(sessionId);
+    }
+    if (previousConn === connId && this.sessionByPid.has(claudePid)) return undefined;
+    this.channels.set(claudePid, connId);
+    return this.tryJoin(claudePid);
+  }
+
+  removeBySession(sessionId: string): Session | undefined {
+    const session = this.sessions.get(sessionId);
+    for (const [pid, hello] of this.hooks) {
+      if (hello.sessionId === sessionId) this.hooks.delete(pid);
+    }
+    if (session) this.dropSession(sessionId);
+    return session;
+  }
+
+  removeByConn(connId: string): Session | undefined {
+    const sessionId = this.sessionByConn.get(connId);
+    const session = sessionId !== undefined ? this.sessions.get(sessionId) : undefined;
+    for (const [pid, conn] of this.channels) {
+      if (conn === connId) this.channels.delete(pid);
+    }
+    if (sessionId !== undefined) this.dropSession(sessionId);
+    return session;
+  }
+
+  setThread(sessionId: string, threadId: string): boolean {
+    const session = this.sessions.get(sessionId);
+    if (!session) return false;
+    if (session.threadId !== undefined) this.sessionByThread.delete(session.threadId);
+    session.threadId = threadId;
+    this.sessionByThread.set(threadId, sessionId);
+    this.persisted.set(sessionId, threadId);
+    return true;
+  }
+
+  getPersistedThread(sessionId: string): string | undefined {
+    return this.persisted.get(sessionId);
+  }
+
+  getBySession(sessionId: string): Session | undefined {
+    return this.sessions.get(sessionId);
+  }
+
+  getByConn(connId: string): Session | undefined {
+    const sessionId = this.sessionByConn.get(connId);
+    return sessionId !== undefined ? this.sessions.get(sessionId) : undefined;
+  }
+
+  getByThread(threadId: string): Session | undefined {
+    const sessionId = this.sessionByThread.get(threadId);
+    return sessionId !== undefined ? this.sessions.get(sessionId) : undefined;
+  }
+
+  list(): Session[] {
+    return [...this.sessions.values()];
+  }
+
+  markInjected(sessionId: string, text: string): void {
+    const entries = this.liveInjected(sessionId);
+    entries.push({ text: normalizeText(text), at: this.now() });
+    this.injected.set(sessionId, entries);
+  }
+
+  consumeEcho(sessionId: string, text: string): boolean {
+    const entries = this.liveInjected(sessionId);
+    const index = entries.findIndex((entry) => entry.text === normalizeText(text));
+    if (index !== -1) entries.splice(index, 1);
+    if (entries.length === 0) this.injected.delete(sessionId);
+    else this.injected.set(sessionId, entries);
+    return index !== -1;
+  }
+
+  private liveInjected(sessionId: string): Injected[] {
+    const cutoff = this.now() - this.echoTtlMs;
+    return (this.injected.get(sessionId) ?? []).filter((entry) => entry.at > cutoff);
+  }
+
+  private tryJoin(pid: number): JoinEvent | undefined {
+    const hello = this.hooks.get(pid);
+    const connId = this.channels.get(pid);
+    if (!hello || connId === undefined) return undefined;
+    this.dropSession(hello.sessionId);
+    const session: Session = {
+      sessionId: hello.sessionId,
+      transcriptPath: hello.transcriptPath,
+      cwd: hello.cwd,
+      claudePid: pid,
+      channelConnId: connId,
+    };
+    this.sessions.set(session.sessionId, session);
+    this.sessionByPid.set(pid, session.sessionId);
+    this.sessionByConn.set(connId, session.sessionId);
+    return { kind: "join", session };
+  }
+
+  private dropSession(sessionId: string): void {
+    const session = this.sessions.get(sessionId);
+    if (!session) return;
+    this.sessions.delete(sessionId);
+    if (this.sessionByPid.get(session.claudePid) === sessionId) this.sessionByPid.delete(session.claudePid);
+    if (this.sessionByConn.get(session.channelConnId) === sessionId) this.sessionByConn.delete(session.channelConnId);
+    if (session.threadId !== undefined && this.sessionByThread.get(session.threadId) === sessionId) {
+      this.sessionByThread.delete(session.threadId);
+    }
+    this.injected.delete(sessionId);
+  }
+}

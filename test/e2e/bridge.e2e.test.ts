@@ -204,10 +204,7 @@ describe("bridge end to end", () => {
       await Bun.sleep(100);
       expect(inbound).toHaveLength(1);
 
-      const result = (await client.callTool({ name: "reply", arguments: { text: "all green" } })) as CallToolResult;
-      expect(result.isError).toBeFalsy();
-      await waitFor(() => port.text(threadId).includes("Claude → you"));
-      expect(port.text(threadId)).toContain("**🤖 Claude → you**\nall green");
+      expect((await client.listTools()).tools).toEqual([]);
     },
     TEST_TIMEOUT,
   );
@@ -261,18 +258,13 @@ describe("bridge end to end", () => {
   );
 
   test(
-    "with no daemon the channel stays up and reply returns an error",
+    "with no daemon the channel stays up and offers no tools",
     async () => {
       const { client } = await startChannel();
-      const first = (await client.callTool({ name: "reply", arguments: { text: "anyone?" } })) as CallToolResult;
-      expect(first.isError).toBe(true);
-      expect(first.content[0]).toMatchObject({ type: "text", text: expect.stringContaining("not reachable") });
-
       await Bun.sleep(300);
-      const tools = await client.listTools();
-      expect(tools.tools.map((t) => t.name)).toEqual(["reply"]);
-      const second = (await client.callTool({ name: "reply", arguments: { text: "still?" } })) as CallToolResult;
-      expect(second.isError).toBe(true);
+      expect((await client.listTools()).tools).toEqual([]);
+      const result = (await client.callTool({ name: "reply", arguments: { text: "anyone?" } })) as CallToolResult;
+      expect(result.isError).toBe(true);
     },
     TEST_TIMEOUT,
   );

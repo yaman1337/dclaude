@@ -5,7 +5,7 @@ A Remote-Control-like Discord mirror for Claude Code. Every Claude Code session 
 Three pieces work together:
 
 - **Daemon** (`src/daemon/`): one long-running process. It holds the only Discord gateway connection, tails each session's transcript and posts it to the forum.
-- **Channel MCP server** (`src/channel/`): Claude Code starts one per session as a channel. It forwards Discord messages and permission verdicts into the session, and gives Claude a `reply` tool.
+- **Channel MCP server** (`src/channel/`): Claude Code starts one per session as a channel. It forwards Discord messages and permission verdicts into the session. It has no tools: Claude answers in its normal response, which is mirrored from the transcript.
 - **Hooks** (`src/hooks/register.ts`): `SessionStart` / `SessionEnd` hooks that tell the daemon a session started (session id, transcript path, cwd) or ended.
 
 ## Requirements
@@ -256,7 +256,7 @@ Other status messages:
                        ▼               channel MCP server  (src/channel)
           src/hooks/register.ts          - capabilities: claude/channel,
           {session_id, transcript_path,    claude/channel/permission
-           cwd, claude_pid: P}           - `reply` tool
+           cwd, claude_pid: P}           - no tools
                        │                 - channel_hello {claude_pid: P}
                        │                         │  (reconnects with backoff,
                        │                         │   buffers while daemon down)

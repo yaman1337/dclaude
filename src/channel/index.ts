@@ -15,9 +15,8 @@ import { DaemonClient } from "./daemonClient.ts";
 export const SERVER_NAME = "discord-bridge";
 
 export const INSTRUCTIONS = [
-  'Messages from the user\'s Discord thread arrive as <channel source="discord-bridge"> events; treat them exactly like prompts typed in the terminal.',
-  "Everything you write in this session, including tool calls, is already mirrored live to that Discord thread, so answer in your normal response.",
-  "Do not call the `reply` tool to answer, and do not add a separate note about having replied: either would show up twice in the thread.",
+  'Messages from the user\'s Discord thread arrive as <channel source="discord-bridge"> events; treat them exactly like prompts typed in the terminal and answer in your normal response.',
+  "Everything you write in this session is already mirrored live to that Discord thread. There is no reply tool, and none is needed.",
 ].join(" ");
 
 const PermissionRequestNotificationSchema = z.object({
@@ -53,34 +52,12 @@ export function createChannelServer(deps: ChannelServerDeps) {
     },
   );
 
-  server.setRequestHandler(ListToolsRequestSchema, () => ({
-    tools: [
-      {
-        name: "reply",
-        description:
-          "Post an extra message to this session's Discord thread. Rarely needed: your normal responses are already mirrored there, so never use it to answer a Discord message.",
-        inputSchema: {
-          type: "object",
-          properties: { text: { type: "string", description: "Markdown message to post." } },
-          required: ["text"],
-        },
-      },
-    ],
-  }));
-
-  server.setRequestHandler(CallToolRequestSchema, (request): CallToolResult => {
-    if (request.params.name !== "reply") return errorResult(`Unknown tool: ${request.params.name}`);
-    const text = request.params.arguments?.text;
-    if (typeof text !== "string" || text.trim() === "") {
-      return errorResult("reply requires a non-empty string `text` argument.");
-    }
-    if (!deps.isConnected() || !deps.send({ type: "reply", text })) {
-      return errorResult(
-        "The discord-bridge daemon is not reachable, so the reply was not delivered. Is the daemon running?",
-      );
-    }
-    return { content: [{ type: "text", text: "Sent to Discord." }] };
-  });
+  // No tools: Claude answers Discord messages in its normal response, which the
+  // daemon mirrors from the transcript. A reply tool made every answer appear twice.
+  server.setRequestHandler(ListToolsRequestSchema, () => ({ tools: [] }));
+  server.setRequestHandler(CallToolRequestSchema, (request): CallToolResult =>
+    errorResult(`Unknown tool: ${request.params.name}`),
+  );
 
   server.setNotificationHandler(PermissionRequestNotificationSchema, (notification) => {
     const { request_id, tool_name } = notification.params;

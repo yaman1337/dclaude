@@ -255,7 +255,12 @@ Only one daemon can run per state directory. Stop the launchd job before you run
 5. Reply in the post to send Claude a prompt. Claude gets it as a channel message and answers in its normal response, which is mirrored like everything else.
 6. When Claude asks you a multiple-choice question (`AskUserQuestion`) and your latest prompt came from Discord, the question is asked in the post: buttons for each option (a menu for multi-select), **Answer in terminal** to hand it back, or type your own answer in the thread. Claude Code then skips its terminal dialog. If your latest prompt was typed in the terminal, the question appears only in the terminal, as usual. While the question waits on Discord, the terminal shows the hook running and has no dialog.
 7. When Claude asks for permission to use a tool, the post gets a `🔐 Permission needed: <tool>` message with **Allow** / **Deny** buttons. The terminal prompt is still there too, and whichever answer arrives first is the one that counts. Once a button is used, the message is labelled `✅ Allowed by <name>` or `❌ Denied by <name>`. If the session ends first, it's labelled `⌛ Expired`. If you answer in the terminal, the buttons are not removed. A later click still adds the `✅`/`❌` label and sends a verdict, but Claude Code has already applied your terminal answer and should ignore it.
-8. When the session ends, the post gets `🔴 Session ended`. If the session's channel connection drops without a clean end, it gets `🔌 Session disconnected` instead.
+8. Subagents: each tool call a subagent makes appears as a grey `↳ 🤖 <description> · <tool>` line, and when it finishes the post gets `✅ <agent> finished · <description> · <duration>` followed by its report. The status line counts running subagents and stays up until they finish.
+9. Slash commands (registered in the forum's server when the daemon starts):
+   - `/skill name:<skill> args:<text>` inside a session's post asks Claude to run one of that session's skills or custom commands. The name autocompletes from the skills Claude Code listed for that session.
+   - `/status` inside a post shows what that session is doing; `/sessions` lists every live session with a link to its post.
+   - Built-in CLI commands such as `/compact`, `/clear` or `/model` can't be run from Discord: Claude Code doesn't process slash commands in channel messages.
+10. When the session ends, the post gets `🔴 Session ended`. If the session's channel connection drops without a clean end, it gets `🔌 Session disconnected` instead.
 
 Other status messages:
 

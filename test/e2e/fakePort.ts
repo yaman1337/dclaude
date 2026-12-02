@@ -1,4 +1,4 @@
-import { ThreadGoneError, type ButtonEvent, type DiscordPort, type SendPayload, type ThreadMessageEvent } from "../../src/daemon/port.ts";
+import { ThreadGoneError, type AutocompleteEvent, type ButtonEvent, type CommandEvent, type DiscordPort, type SendPayload, type ThreadMessageEvent } from "../../src/daemon/port.ts";
 import type { Payload } from "../../src/daemon/sendQueue.ts";
 
 export interface Ack {
@@ -21,6 +21,8 @@ export class FakeDiscordPort implements DiscordPort {
   deleted: string[] = [];
   gone = new Set<string>();
   private deleteCb: ((threadId: string) => void) | undefined;
+  private commandCb: ((e: CommandEvent) => void) | undefined;
+  private autocompleteCb: ((e: AutocompleteEvent) => void) | undefined;
   private messageCb: ((e: ThreadMessageEvent) => void) | undefined;
   private buttonCb: ((e: ButtonEvent) => void) | undefined;
   private n = 0;
@@ -68,6 +70,31 @@ export class FakeDiscordPort implements DiscordPort {
   deleteThread(threadId: string): void {
     this.gone.add(threadId);
     this.deleteCb?.(threadId);
+  }
+  onCommand(cb: (e: CommandEvent) => void): void {
+    this.commandCb = cb;
+  }
+  onAutocomplete(cb: (e: AutocompleteEvent) => void): void {
+    this.autocompleteCb = cb;
+  }
+  command(threadId: string, name: string, options: Record<string, string> = {}, userId = this.user.userId): { text: string; ephemeral?: boolean }[] {
+    const replies: { text: string; ephemeral?: boolean }[] = [];
+    this.commandCb?.({
+      name,
+      threadId,
+      userId,
+      userName: "alice",
+      options,
+      reply: async (text, ephemeral) => {
+        replies.push({ text, ephemeral });
+      },
+    });
+    return replies;
+  }
+  autocomplete(threadId: string, commandName: string, focused: string, userId = this.user.userId): { name: string; value: string }[][] {
+    const out: { name: string; value: string }[][] = [];
+    this.autocompleteCb?.({ commandName, threadId, userId, focused, respond: async (c) => void out.push(c) });
+    return out;
   }
   async archive(threadId: string): Promise<void> {
     this.archived.push(threadId);

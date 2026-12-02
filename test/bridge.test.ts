@@ -4,7 +4,7 @@ import { join } from "node:path";
 import type { Socket } from "bun";
 import type { RegistrySnapshot } from "../src/core/registry.ts";
 import { Bridge, NOT_CONNECTED_NOTICE, type BridgeDeps } from "../src/daemon/bridge.ts";
-import type { ButtonEvent, DiscordPort, SendPayload, ThreadMessageEvent } from "../src/daemon/port.ts";
+import type { AutocompleteEvent, ButtonEvent, CommandEvent, DiscordPort, SendPayload, ThreadMessageEvent } from "../src/daemon/port.ts";
 import { permCustomId, ThreadGoneError } from "../src/daemon/port.ts";
 import type { Payload } from "../src/daemon/sendQueue.ts";
 import { startSocketServer, type SocketServer } from "../src/daemon/socket.ts";
@@ -40,6 +40,8 @@ class FakePort implements DiscordPort {
   deleted: string[] = [];
   gone = new Set<string>();
   private deleteCb: ((threadId: string) => void) | undefined;
+  private commandCb: ((e: CommandEvent) => void) | undefined;
+  private autocompleteCb: ((e: AutocompleteEvent) => void) | undefined;
   private messageCb: ((e: ThreadMessageEvent) => void) | undefined;
   private buttonCb: ((e: ButtonEvent) => void) | undefined;
   private n = 0;
@@ -84,6 +86,31 @@ class FakePort implements DiscordPort {
   deleteThread(threadId: string): void {
     this.gone.add(threadId);
     this.deleteCb?.(threadId);
+  }
+  onCommand(cb: (e: CommandEvent) => void): void {
+    this.commandCb = cb;
+  }
+  onAutocomplete(cb: (e: AutocompleteEvent) => void): void {
+    this.autocompleteCb = cb;
+  }
+  command(threadId: string, name: string, options: Record<string, string> = {}, userId = ALLOWED): { text: string; ephemeral?: boolean }[] {
+    const replies: { text: string; ephemeral?: boolean }[] = [];
+    this.commandCb?.({
+      name,
+      threadId,
+      userId,
+      userName: "alice",
+      options,
+      reply: async (text, ephemeral) => {
+        replies.push({ text, ephemeral });
+      },
+    });
+    return replies;
+  }
+  autocomplete(threadId: string, commandName: string, focused: string, userId = ALLOWED): { name: string; value: string }[][] {
+    const out: { name: string; value: string }[][] = [];
+    this.autocompleteCb?.({ commandName, threadId, userId, focused, respond: async (c) => void out.push(c) });
+    return out;
   }
   async archive(threadId: string): Promise<void> {
     this.archived.push(threadId);
@@ -638,6 +665,59 @@ describe("Bridge deleted posts and status line", () => {
     appendFileSync(path, JSON.stringify({ type: "system", subtype: "turn_duration", durationMs: 65_000 }) + "\n");
     await waitFor(() => port.text(threadId).includes("✻ Thought for 1m 5s"));
     expect(port.text(threadId)).not.toContain("✻ Thinking…");
+  });
+});
+
+describe("Bridge slash commands", () => {
+  test("/skill autocompletes from the session's listing and injects a run request", async () => {
+    const port = new FakePort();
+    await startBridge(port);
+    const path = transcript("a");
+    const { client, threadId } = await joined(port, "sess-a", 4001, path);
+    await waitFor(() => port.text(threadId).includes("Hello from the channel"));
+    appendFileSync(
+      path,
+      JSON.stringify({ type: "attachment", attachment: { type: "skill_listing", content: "- self-review: Review the diff\n- harness:plan: Plan" } }) +
+        "\n",
+    );
+
+    const choices = port.autocomplete(threadId, "skill", "rev");
+    await waitFor(() => choices.length === 1);
+    expect(choices[0]).toEqual([{ name: "/self-review — Review the diff", value: "self-review" }]);
+
+    const replies = port.command(threadId, "skill", { name: "self-review", args: "quick" });
+    await waitFor(() => client.received.length === 1);
+    expect(client.received[0]).toMatchObject({
+      type: "inbound",
+      content: "Run the /self-review skill with these arguments: quick.",
+    });
+    await waitFor(() => replies.length === 1);
+    expect(replies[0]).toEqual({ text: "▶️ **/self-review** quick", ephemeral: undefined });
+  });
+
+  test("/status and /sessions describe live sessions; strangers are refused", async () => {
+    const port = new FakePort();
+    await startBridge(port);
+    const { threadId } = await joined(port, "sess-a", 4001, transcript("a"));
+    await waitFor(() => port.text(threadId).includes("Hello from the channel"));
+
+    const status = port.command(threadId, "status");
+    await waitFor(() => status.length === 1);
+    expect(status[0]?.text).toContain("`project` · 💤 idle");
+    expect(status[0]?.text).toContain("last prompt from Discord");
+    expect(status[0]?.ephemeral).toBe(true);
+
+    const sessions = port.command("elsewhere", "sessions");
+    await waitFor(() => sessions.length === 1);
+    expect(sessions[0]?.text).toBe(`• <#${threadId}> — \`project\` · 💤 idle`);
+
+    const outside = port.command("elsewhere", "status");
+    await waitFor(() => outside.length === 1);
+    expect(outside[0]?.text).toContain("no live session");
+
+    const stranger = port.command(threadId, "status", {}, "999");
+    await waitFor(() => stranger.length === 1);
+    expect(stranger[0]?.text).toContain("not allowed");
   });
 });
 

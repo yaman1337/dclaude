@@ -16,6 +16,9 @@ import {
   type StringSelectMenuInteraction,
   type ForumChannel,
   type Interaction,
+  type AutocompleteInteraction,
+  type ChatInputCommandInteraction,
+  ApplicationCommandOptionType,
   type Message,
   type MessageCreateOptions,
   type ThreadChannel,
@@ -30,6 +33,9 @@ import {
   type DiscordPort,
   type SendPayload,
   type ThreadMessageEvent,
+  SLASH_COMMANDS,
+  type AutocompleteEvent,
+  type CommandEvent,
 } from "./port.ts";
 import type { Payload } from "./sendQueue.ts";
 
@@ -131,6 +137,8 @@ export class DiscordJsPort implements DiscordPort {
   private readonly messageCallbacks: ((e: ThreadMessageEvent) => void)[] = [];
   private readonly buttonCallbacks: ((e: ButtonEvent) => void)[] = [];
   private readonly deleteCallbacks: ((threadId: string) => void)[] = [];
+  private readonly commandCallbacks: ((e: CommandEvent) => void)[] = [];
+  private readonly autocompleteCallbacks: ((e: AutocompleteEvent) => void)[] = [];
   private forum: ForumChannel | null = null;
 
   constructor(private readonly config: Config) {
@@ -162,6 +170,38 @@ export class DiscordJsPort implements DiscordPort {
       );
     }
     this.forum = channel;
+    await this.registerCommands(channel.guildId);
+  }
+
+  private async registerCommands(guildId: string): Promise<void> {
+    try {
+      await this.client.application?.commands.set(
+        SLASH_COMMANDS.map((c) => ({
+          name: c.name,
+          description: c.description,
+          options: c.options.map((o) => ({
+            name: o.name,
+            description: o.description,
+            type: ApplicationCommandOptionType.String as const,
+            required: o.required,
+            autocomplete: o.autocomplete,
+          })),
+        })),
+        guildId,
+      );
+    } catch (err) {
+      console.error(
+        `${new Date().toISOString()} could not register slash commands (re-invite the bot with the applications.commands scope): ${String(err)}`,
+      );
+    }
+  }
+
+  onCommand(cb: (e: CommandEvent) => void): void {
+    this.commandCallbacks.push(cb);
+  }
+
+  onAutocomplete(cb: (e: AutocompleteEvent) => void): void {
+    this.autocompleteCallbacks.push(cb);
   }
 
   async stop(): Promise<void> {
@@ -248,6 +288,14 @@ export class DiscordJsPort implements DiscordPort {
   }
 
   private handleInteraction(interaction: Interaction): void {
+    if (interaction.isChatInputCommand()) {
+      this.handleCommand(interaction);
+      return;
+    }
+    if (interaction.isAutocomplete()) {
+      this.handleAutocomplete(interaction);
+      return;
+    }
     if (!interaction.isButton() && !interaction.isStringSelectMenu()) return;
     if (!interaction.customId.startsWith("perm:") && !interaction.customId.startsWith("ask:")) return;
     const event: ButtonEvent = {
@@ -260,6 +308,41 @@ export class DiscordJsPort implements DiscordPort {
       ack: (text, ephemeral) => this.ack(interaction, text, ephemeral),
     };
     for (const cb of this.buttonCallbacks) cb(event);
+  }
+
+  private handleCommand(interaction: ChatInputCommandInteraction): void {
+    const options: Record<string, string> = {};
+    for (const o of interaction.options.data) if (typeof o.value === "string") options[o.name] = o.value;
+    const event: CommandEvent = {
+      name: interaction.commandName,
+      threadId: interaction.channelId,
+      userId: interaction.user.id,
+      userName: interaction.user.displayName,
+      options,
+      reply: async (text, ephemeral) => {
+        await wrapped(() =>
+          interaction.reply({
+            content: text,
+            allowedMentions: { parse: [] },
+            ...(ephemeral ? { flags: MessageFlags.Ephemeral } : {}),
+          }),
+        );
+      },
+    };
+    for (const cb of this.commandCallbacks) cb(event);
+  }
+
+  private handleAutocomplete(interaction: AutocompleteInteraction): void {
+    const event: AutocompleteEvent = {
+      commandName: interaction.commandName,
+      threadId: interaction.channelId,
+      userId: interaction.user.id,
+      focused: String(interaction.options.getFocused()),
+      respond: async (choices) => {
+        await wrapped(() => interaction.respond(choices.slice(0, 25)));
+      },
+    };
+    for (const cb of this.autocompleteCallbacks) cb(event);
   }
 
   private async ack(interaction: ButtonInteraction | StringSelectMenuInteraction, text?: string, ephemeral?: boolean): Promise<void> {

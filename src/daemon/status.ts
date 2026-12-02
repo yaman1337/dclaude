@@ -92,6 +92,15 @@ export class StatusLine {
     this.log = opts.log ?? (() => {});
   }
 
+  get runningAgents(): number {
+    return this.agents;
+  }
+
+  /** How long the current turn has run, or undefined when idle. */
+  get elapsedMs(): number | undefined {
+    return this.startedAt === undefined ? undefined : this.now() - this.startedAt;
+  }
+
   get active(): boolean {
     return this.startedAt !== undefined;
   }

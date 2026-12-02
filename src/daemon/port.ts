@@ -38,6 +38,39 @@ export interface ButtonEvent {
   ack(text?: string, ephemeral?: boolean): Promise<void>;
 }
 
+export interface CommandEvent {
+  name: string;
+  /** Channel the command was used in; a thread id inside the forum. */
+  threadId: string;
+  userId: string;
+  userName: string;
+  options: Record<string, string>;
+  reply(text: string, ephemeral?: boolean): Promise<void>;
+}
+
+export interface AutocompleteEvent {
+  commandName: string;
+  threadId: string;
+  userId: string;
+  /** What the user has typed so far in the focused option. */
+  focused: string;
+  respond(choices: { name: string; value: string }[]): Promise<void>;
+}
+
+/** The bot's slash commands, registered in the forum's server on start. */
+export const SLASH_COMMANDS = [
+  {
+    name: "skill",
+    description: "Run one of this session's skills or custom commands",
+    options: [
+      { name: "name", description: "Skill or command", type: "string", required: true, autocomplete: true },
+      { name: "args", description: "Arguments", type: "string", required: false, autocomplete: false },
+    ],
+  },
+  { name: "status", description: "What this session is doing", options: [] },
+  { name: "sessions", description: "List live Claude Code sessions", options: [] },
+] as const;
+
 /** The thread no longer exists, usually because someone deleted the post. */
 export class ThreadGoneError extends Error {
   readonly permanent = true;
@@ -56,6 +89,8 @@ export interface DiscordPort {
   editButtonsResolved(threadId: string, messageId: string, label: string): Promise<void>;
   onThreadMessage(cb: (e: ThreadMessageEvent) => void): void;
   onButton(cb: (e: ButtonEvent) => void): void;
+  onCommand(cb: (e: CommandEvent) => void): void;
+  onAutocomplete(cb: (e: AutocompleteEvent) => void): void;
   /** A forum post was deleted. */
   onThreadDelete(cb: (threadId: string) => void): void;
   /** Shows "<bot> is typing…" in the thread for about 10 seconds. */

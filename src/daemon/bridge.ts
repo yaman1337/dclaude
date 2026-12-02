@@ -6,10 +6,11 @@ import { chunkText, neutralizeMentions, renderSubagentFinish, threadTitle, Trans
 import { parseLine, type TranscriptEvent } from "../core/transcript.ts";
 import { isAllowed, type Config } from "../shared/config.ts";
 import { sanitizeMeta, type AskQuestion, type AskRequest, type Message, type PermissionRequest } from "../shared/protocol.ts";
-import { parsePermCustomId, permCustomId, ThreadGoneError, type ButtonEvent, type DiscordPort, type ThreadMessageEvent } from "./port.ts";
+import { parsePermCustomId, permCustomId, ThreadGoneError, type AutocompleteEvent, type ButtonEvent, type CommandEvent, type DiscordPort, type ThreadMessageEvent } from "./port.ts";
 import { SendQueue, type Payload, type SendQueueOptions } from "./sendQueue.ts";
 import { formatDuration, StatusLine, type StatusOptions } from "./status.ts";
 import { subagentDir, SubagentWatcher, type Subagent } from "./subagents.ts";
+import { SkillIndex } from "./skills.ts";
 import type { SocketHandlers, SocketServer } from "./socket.ts";
 import { Tailer } from "./tailer.ts";
 import { backfillStart } from "./backfill.ts";
@@ -36,6 +37,8 @@ interface LiveSession {
   sessionId: string;
   claudePid: number;
   cwd: string;
+  transcriptPath: string;
+  skills?: SkillIndex;
   /** Settles once the first post exists and the tailer has caught up. */
   ready: Promise<string | undefined>;
   threadId?: string;
@@ -169,6 +172,12 @@ export class Bridge {
     };
     port.onThreadMessage((e) => this.onThreadMessage(e));
     port.onThreadDelete((threadId) => this.onThreadGone(threadId, []));
+    port.onCommand((e) => {
+      this.onCommand(e).catch((err) => this.log(`command /${e.name} failed: ${String(err)}`));
+    });
+    port.onAutocomplete((e) => {
+      this.onAutocomplete(e).catch((err) => this.log(`autocomplete failed: ${String(err)}`));
+    });
     port.onButton((e) => {
       this.onButton(e).catch((err) => this.log(`button handling failed: ${String(err)}`));
     });
@@ -295,6 +304,7 @@ export class Bridge {
       sessionId: session.sessionId,
       claudePid: session.claudePid,
       cwd: session.cwd,
+      transcriptPath: session.transcriptPath,
       ready: Promise.resolve(undefined),
       caughtUp: false,
       buffer: [],
@@ -746,6 +756,97 @@ export class Bridge {
     this.live.get(p.sessionId)?.status.setDetail(undefined);
     const who = neutralizeMentions(e.userName);
     await this.resolveButtons(p, parsed.behavior === "allow" ? `✅ Allowed by ${who}` : `❌ Denied by ${who}`);
+  }
+
+  private skillIndex(state: LiveSession): SkillIndex {
+    state.skills ??= new SkillIndex(state.transcriptPath);
+    return state.skills;
+  }
+
+  private async onAutocomplete(e: AutocompleteEvent): Promise<void> {
+    if (e.commandName !== "skill" || !isAllowed(this.config, e.userId)) {
+      await e.respond([]);
+      return;
+    }
+    const state = this.liveByThread(e.threadId);
+    if (!state) {
+      await e.respond([]);
+      return;
+    }
+    const query = e.focused.trim().toLowerCase().replace(/^\//, "");
+    const skills = await this.skillIndex(state).list();
+    const ranked = skills
+      .filter((s) => query === "" || s.name.toLowerCase().includes(query))
+      .sort((a, b) => Number(!a.name.toLowerCase().startsWith(query)) - Number(!b.name.toLowerCase().startsWith(query)));
+    await e.respond(
+      ranked.slice(0, 25).map((s) => {
+        const label = s.description ? `/${s.name} — ${s.description}` : `/${s.name}`;
+        return { name: label.length > 100 ? `${label.slice(0, 99)}…` : label, value: s.name.slice(0, 100) };
+      }),
+    );
+  }
+
+  private describeSession(state: LiveSession): string {
+    const where = (basename(state.cwd) || state.cwd).replace(/`/g, "ˋ");
+    const elapsed = state.status.elapsedMs;
+    const agents = state.status.runningAgents;
+    const doing = elapsed === undefined ? "💤 idle" : `⚙️ working for ${formatDuration(elapsed)}`;
+    return `\`${where}\` · ${doing}${agents > 0 ? ` · ${agents} agent${agents === 1 ? "" : "s"} running` : ""}`;
+  }
+
+  private async onCommand(e: CommandEvent): Promise<void> {
+    if (!isAllowed(this.config, e.userId)) {
+      await e.reply("You're not allowed to use this bot.", true);
+      return;
+    }
+    if (e.name === "sessions") {
+      const lines = [...this.live.values()]
+        .filter((s) => s.threadId !== undefined && !s.ending)
+        .map((s) => `• <#${s.threadId}> — ${this.describeSession(s)}`);
+      await e.reply(lines.length > 0 ? lines.join("\n") : "No live sessions.", true);
+      return;
+    }
+    const state = this.liveByThread(e.threadId);
+    if (!state) {
+      await e.reply("There's no live session in this channel. Use it inside a session's post.", true);
+      return;
+    }
+    if (e.name === "status") {
+      const from = state.lastPromptFromDiscord ? "Discord" : "the terminal";
+      await e.reply(
+        neutralizeMentions(
+          `${this.describeSession(state)}\nSession \`${state.sessionId.slice(0, 8)}\` · last prompt from ${from}`,
+        ),
+        true,
+      );
+      return;
+    }
+    if (e.name === "skill") {
+      const name = (e.options.name ?? "").trim().replace(/^\//, "");
+      const args = (e.options.args ?? "").trim();
+      if (!name) {
+        await e.reply("Pick a skill.", true);
+        return;
+      }
+      const session = this.registry.getByThread(e.threadId);
+      const content = `Run the /${name} skill${args ? ` with these arguments: ${args}` : ""}.`;
+      if (session) this.registry.markInjected(session.sessionId, content);
+      const delivered =
+        session !== undefined &&
+        this.send(session.channelConnId, {
+          type: "inbound",
+          content,
+          meta: sanitizeMeta({ user_id: e.userId, user_name: e.userName, thread_id: e.threadId }),
+        });
+      if (!delivered) {
+        await e.reply(NOT_CONNECTED_NOTICE, true);
+        return;
+      }
+      state.status.busy(undefined);
+      await e.reply(neutralizeMentions(`▶️ **/${name}**${args ? ` ${args}` : ""}`));
+      return;
+    }
+    await e.reply(`Unknown command /${e.name}.`, true);
   }
 
   private onThreadMessage(e: ThreadMessageEvent): void {

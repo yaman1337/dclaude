@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Claude Code status line command that saves what Claude Code sends it, so the
+# bridge's /usage command can show plan limits, context and cost in Discord.
+#
+#   bin/statusline                 prints a small default status line
+#   bin/statusline '<command>'     passes the same input to your own status line
+#                                  command and prints whatever it prints
+set -u
+
+input=$(cat)
+state="${BRIDGE_STATE_DIR:-$HOME/.claude-discord-bridge}"
+state="${state/#\~/$HOME}"
+sid=$(printf '%s' "$input" | sed -n 's/.*"session_id"[[:space:]]*:[[:space:]]*"\([A-Za-z0-9_-]*\)".*/\1/p' | head -n 1)
+if [ -n "$sid" ]; then
+  dir="$state/status"
+  { mkdir -p -m 700 "$dir" && printf '%s' "$input" > "$dir/$sid.json.tmp" && mv -f "$dir/$sid.json.tmp" "$dir/$sid.json"; } 2>/dev/null
+fi
+
+if [ $# -gt 0 ]; then
+  printf '%s' "$input" | bash -c "$*"
+  exit $?
+fi
+
+if command -v jq >/dev/null 2>&1; then
+  printf '%s' "$input" | jq -r '
+    [ .model.display_name,
+      (if .context_window.used_percentage then "ctx \(.context_window.used_percentage | floor)%" else empty end),
+      (if .rate_limits.five_hour.used_percentage then "5h \(.rate_limits.five_hour.used_percentage | floor)%" else empty end)
+    ] | map(select(. != null)) | join(" · ")' 2>/dev/null
+else
+  printf '%s\n' "${PWD##*/}"
+fi

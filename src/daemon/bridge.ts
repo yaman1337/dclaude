@@ -11,6 +11,7 @@ import { SendQueue, type Payload, type SendQueueOptions } from "./sendQueue.ts";
 import { formatDuration, StatusLine, type StatusOptions } from "./status.ts";
 import { subagentDir, SubagentWatcher, type Subagent } from "./subagents.ts";
 import { SkillIndex } from "./skills.ts";
+import { formatUsage, latestSnapshot, readSnapshot } from "./usage.ts";
 import type { SocketHandlers, SocketServer } from "./socket.ts";
 import { Tailer } from "./tailer.ts";
 import { backfillStart } from "./backfill.ts";
@@ -804,6 +805,12 @@ export class Bridge {
         .filter((s) => s.threadId !== undefined && !s.ending)
         .map((s) => `• <#${s.threadId}> — ${this.describeSession(s)}`);
       await e.reply(lines.length > 0 ? lines.join("\n") : "No live sessions.", true);
+      return;
+    }
+    if (e.name === "usage") {
+      const here = this.liveByThread(e.threadId);
+      const session = here ? readSnapshot(this.config.stateDir, here.sessionId) : undefined;
+      await e.reply(formatUsage(latestSnapshot(this.config.stateDir), session, this.now()), true);
       return;
     }
     const state = this.liveByThread(e.threadId);

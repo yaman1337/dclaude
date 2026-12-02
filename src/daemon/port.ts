@@ -68,6 +68,7 @@ export const SLASH_COMMANDS = [
     ],
   },
   { name: "status", description: "What this session is doing", options: [] },
+  { name: "usage", description: "Plan limits (5-hour and 7-day), plus this session's context and cost", options: [] },
   { name: "sessions", description: "List live Claude Code sessions", options: [] },
 ] as const;
 

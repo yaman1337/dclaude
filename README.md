@@ -259,6 +259,12 @@ Only one daemon can run per state directory. Stop the launchd job before you run
 9. Slash commands (registered in the forum's server when the daemon starts):
    - `/skill name:<skill> args:<text>` inside a session's post asks Claude to run one of that session's skills or custom commands. The name autocompletes from the skills Claude Code listed for that session.
    - `/status` inside a post shows what that session is doing; `/sessions` lists every live session with a link to its post.
+   - `/usage` shows your plan's 5-hour and 7-day limits with reset times, plus the current session's model, context and cost. It reads what Claude Code gives the status line, so your status line script must save its stdin JSON to `~/.claude-discord-bridge/status/<session_id>.json`:
+     ```sh
+     input=$(cat)
+     sid=$(printf '%s' "$input" | jq -r '.session_id // empty')
+     [ -n "$sid" ] && { d="$HOME/.claude-discord-bridge/status"; mkdir -p "$d" && printf '%s' "$input" > "$d/$sid.json.tmp" && mv -f "$d/$sid.json.tmp" "$d/$sid.json"; } 2>/dev/null
+     ```
    - Built-in CLI commands such as `/compact`, `/clear` or `/model` can't be run from Discord: Claude Code doesn't process slash commands in channel messages.
 10. When the session ends, the post gets `🔴 Session ended`. If the session's channel connection drops without a clean end, it gets `🔌 Session disconnected` instead.
 

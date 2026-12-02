@@ -200,6 +200,29 @@ function todos(input: unknown): string[] {
   });
 }
 
+function askQuestions(input: unknown): string | undefined {
+  const list = typeof input === "object" && input !== null ? (input as Record<string, unknown>).questions : undefined;
+  if (!Array.isArray(list) || list.length === 0) return undefined;
+  const blocks = list.flatMap((q) => {
+    const question = field(q, "question");
+    if (!question) return [];
+    const header = field(q, "header");
+    const multi = typeof q === "object" && q !== null && (q as Record<string, unknown>).multiSelect === true;
+    const opts = typeof q === "object" && q !== null ? (q as Record<string, unknown>).options : undefined;
+    const lines = [`**❓ ${header ? `${header}: ` : ""}${question}**${multi ? " _(pick any)_" : ""}`];
+    if (Array.isArray(opts)) {
+      opts.forEach((o, i) => {
+        const label = field(o, "label");
+        if (!label) return;
+        const description = field(o, "description");
+        lines.push(`${i + 1}. **${label}**${description ? ` — ${description}` : ""}`);
+      });
+    }
+    return [lines.join("\n")];
+  });
+  return blocks.length > 0 ? blocks.join("\n\n") : undefined;
+}
+
 function shortId(id: string): string {
   return id.replace(/[^A-Za-z0-9]/g, "").slice(-8) || "output";
 }
@@ -256,6 +279,10 @@ export class TranscriptRenderer {
       const command = field(input, "command") ?? "";
       const line = subtext(description ? `${head} · ${truncate(description, INLINE_LIMIT)}` : head);
       return command ? `${line}\n${codeBlock(truncate(command, BASH_COMMAND_LIMIT), "sh")}` : line;
+    }
+    if (name === "AskUserQuestion") {
+      const rendered = askQuestions(input);
+      if (rendered) return rendered;
     }
     if (name === "TodoWrite") {
       const items = todos(input);

@@ -149,6 +149,25 @@ describe("renderEvent", () => {
     expect(contents({ type: "tool_call", id: "t", name: "Other", input: {} })).toEqual(["-# 🔧 **Other**"]);
   });
 
+  test("renders AskUserQuestion as a readable question with numbered options", () => {
+    const [out] = contents({
+      type: "tool_call",
+      id: "t",
+      name: "AskUserQuestion",
+      input: {
+        questions: [
+          {
+            question: "Approve this?",
+            header: "Test",
+            multiSelect: false,
+            options: [{ label: "Approve", description: "Do it" }, { label: "Reject" }],
+          },
+        ],
+      },
+    });
+    expect(out).toBe("**❓ Test: Approve this?**\n1. **Approve** — Do it\n2. **Reject**");
+  });
+
   test("renders TodoWrite as a checklist", () => {
     const [out] = contents({
       type: "tool_call",

@@ -15,9 +15,9 @@ import { DaemonClient } from "./daemonClient.ts";
 export const SERVER_NAME = "discord-bridge";
 
 export const INSTRUCTIONS = [
-  'Messages from the user\'s Discord thread arrive as <channel source="discord-bridge"> events.',
-  "The user is likely away from the terminal, so answer them by calling the `reply` tool rather than only writing in the session.",
-  "Replies are plain markdown. The full session transcript is already mirrored to the thread, so do not repeat long output in a reply; summarise or refer to it.",
+  'Messages from the user\'s Discord thread arrive as <channel source="discord-bridge"> events; treat them exactly like prompts typed in the terminal.',
+  "Everything you write in this session, including tool calls, is already mirrored live to that Discord thread, so answer in your normal response.",
+  "Do not call the `reply` tool to answer, and do not add a separate note about having replied: either would show up twice in the thread.",
 ].join(" ");
 
 const PermissionRequestNotificationSchema = z.object({
@@ -57,7 +57,8 @@ export function createChannelServer(deps: ChannelServerDeps) {
     tools: [
       {
         name: "reply",
-        description: "Send a message to the user's Discord thread for this session. Plain markdown.",
+        description:
+          "Post an extra message to this session's Discord thread. Rarely needed: your normal responses are already mirrored there, so never use it to answer a Discord message.",
         inputSchema: {
           type: "object",
           properties: { text: { type: "string", description: "Markdown message to post." } },

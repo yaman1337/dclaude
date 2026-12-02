@@ -9,6 +9,7 @@ import { permCustomId, ThreadGoneError } from "../src/daemon/port.ts";
 import type { Payload } from "../src/daemon/sendQueue.ts";
 import { startSocketServer, type SocketServer } from "../src/daemon/socket.ts";
 import { Tailer } from "../src/daemon/tailer.ts";
+import { exchange } from "../src/hooks/ask.ts";
 import type { Config } from "../src/shared/config.ts";
 import { encode, LineDecoder, type Message } from "../src/shared/protocol.ts";
 
@@ -99,7 +100,7 @@ class FakePort implements DiscordPort {
   message(threadId: string, text: string, userId = ALLOWED): void {
     this.messageCb?.({ threadId, parentId: "forum", userId, userName: "alice", text, messageId: `u${++this.n}` });
   }
-  click(threadId: string, messageId: string, customId: string, userId = ALLOWED): Ack[] {
+  click(threadId: string, messageId: string, customId: string, userId = ALLOWED, values?: string[]): Ack[] {
     const acks: Ack[] = [];
     this.buttonCb?.({
       threadId,
@@ -107,6 +108,7 @@ class FakePort implements DiscordPort {
       userId,
       userName: "alice",
       customId,
+      ...(values ? { values } : {}),
       ack: async (text, ephemeral) => {
         acks.push({ text, ephemeral });
       },
@@ -636,6 +638,114 @@ describe("Bridge deleted posts and status line", () => {
     appendFileSync(path, JSON.stringify({ type: "system", subtype: "turn_duration", durationMs: 65_000 }) + "\n");
     await waitFor(() => port.text(threadId).includes("✻ Thought for 1m 5s"));
     expect(port.text(threadId)).not.toContain("✻ Thinking…");
+  });
+});
+
+describe("Bridge AskUserQuestion", () => {
+  const QUESTIONS = [
+    { question: "Approve?", header: "Test", multiSelect: false, options: [{ label: "Approve" }, { label: "Reject" }] },
+  ];
+
+  function askMessages(port: FakePort, threadId: string) {
+    return port.sends.filter((m) => m.threadId === threadId && (m.payload.buttons?.length || m.payload.select));
+  }
+
+  async function askFromDiscordSession() {
+    const port = new FakePort();
+    await startBridge(port);
+    const path = transcript("a");
+    const { threadId } = await joined(port, "sess-a", 4001, path);
+    await waitFor(() => port.text(threadId).includes("Hello from the channel"));
+    const hook = await connect();
+    hook.send({ type: "ask_request", request_id: "q1", session_id: "sess-a", questions: QUESTIONS });
+    await waitFor(() => askMessages(port, threadId).length === 1);
+    return { port, threadId, hook, path };
+  }
+
+  test("asks in Discord when the last prompt came from there, and returns the clicked label", async () => {
+    const { port, threadId, hook } = await askFromDiscordSession();
+    const msg = askMessages(port, threadId)[0]!;
+    expect(msg.payload.content).toContain("🗳️ **Test: Approve?**");
+    expect(msg.payload.buttons?.map((b) => b.label)).toEqual(["Approve", "Reject", "Answer in terminal"]);
+
+    port.click(threadId, msg.messageId, "ask:q1:0:1");
+    await waitFor(() => hook.received.length === 1);
+    expect(hook.received[0]).toEqual({ type: "ask_answer", request_id: "q1", answers: { "Approve?": "Reject" } });
+    await waitFor(() => port.edits.some((e) => e.label.includes("✅ Reject")));
+
+    const late = port.click(threadId, msg.messageId, "ask:q1:0:0");
+    await waitFor(() => late.length === 1);
+    expect(late[0]?.text).toContain("already answered");
+  });
+
+  test("falls back to the terminal at once when the last prompt was typed there", async () => {
+    const port = new FakePort();
+    await startBridge(port);
+    const path = transcript("a");
+    const { threadId } = await joined(port, "sess-a", 4001, path);
+    await waitFor(() => port.text(threadId).includes("Hello from the channel"));
+    appendFileSync(path, userLine("typed in the terminal"));
+    await waitFor(() => port.text(threadId).includes("typed in the terminal"));
+
+    const hook = await connect();
+    hook.send({ type: "ask_request", request_id: "q2", session_id: "sess-a", questions: QUESTIONS });
+    await waitFor(() => hook.received.length === 1);
+    expect(hook.received[0]).toEqual({ type: "ask_answer", request_id: "q2" });
+    expect(askMessages(port, threadId)).toHaveLength(0);
+  });
+
+  test("a typed message answers the question instead of becoming a prompt", async () => {
+    const { port, threadId, hook } = await askFromDiscordSession();
+    port.message(threadId, "maybe later");
+    await waitFor(() => hook.received.length === 1);
+    expect(hook.received[0]).toEqual({ type: "ask_answer", request_id: "q1", answers: { "Approve?": "maybe later" } });
+  });
+
+  test("the terminal button hands the question back to the terminal", async () => {
+    const first = await askFromDiscordSession();
+    const msg = askMessages(first.port, first.threadId)[0]!;
+    first.port.click(first.threadId, msg.messageId, "ask:q1:term");
+    await waitFor(() => first.hook.received.length === 1);
+    expect(first.hook.received[0]).toEqual({ type: "ask_answer", request_id: "q1" });
+    await waitFor(() => first.port.edits.some((e) => e.label.includes("Moved to the terminal")));
+  });
+
+  test("the real hook exchange round-trips through the daemon socket", async () => {
+    const port = new FakePort();
+    await startBridge(port);
+    const { threadId } = await joined(port, "sess-a", 4001, transcript("a"));
+    await waitFor(() => port.text(threadId).includes("Hello from the channel"));
+    const line = encode({ type: "ask_request", request_id: "q9", session_id: "sess-a", questions: QUESTIONS });
+    const pending = exchange(config.socketPath, line, "q9", 3000);
+    await waitFor(() => askMessages(port, threadId).length === 1);
+    port.click(threadId, askMessages(port, threadId)[0]!.messageId, "ask:q9:0:0");
+    expect(await pending).toEqual({ type: "ask_answer", request_id: "q9", answers: { "Approve?": "Approve" } });
+  });
+
+  test("a hook that goes away resolves the buttons", async () => {
+    const { port, hook } = await askFromDiscordSession();
+    hook.socket.end();
+    await waitFor(() => port.edits.some((e) => e.label.includes("Answered in the terminal")));
+  });
+
+  test("multi-select questions use a select menu and join the labels", async () => {
+    const port = new FakePort();
+    await startBridge(port);
+    const { threadId } = await joined(port, "sess-a", 4001, transcript("a"));
+    await waitFor(() => port.text(threadId).includes("Hello from the channel"));
+    const hook = await connect();
+    hook.send({
+      type: "ask_request",
+      request_id: "q3",
+      session_id: "sess-a",
+      questions: [{ question: "Which?", multiSelect: true, options: [{ label: "A" }, { label: "B" }, { label: "C" }] }],
+    });
+    await waitFor(() => askMessages(port, threadId).length === 1);
+    const msg = askMessages(port, threadId)[0]!;
+    expect(msg.payload.select).toMatchObject({ customId: "ask:q3:0:sel", minValues: 1, maxValues: 3 });
+    port.click(threadId, msg.messageId, "ask:q3:0:sel", ALLOWED, ["0", "2"]);
+    await waitFor(() => hook.received.length === 1);
+    expect(hook.received[0]).toEqual({ type: "ask_answer", request_id: "q3", answers: { "Which?": "A, C" } });
   });
 });
 

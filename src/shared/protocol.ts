@@ -41,10 +41,37 @@ export interface PermissionVerdict {
   behavior: "allow" | "deny";
 }
 
-export type HookMessage = HookSessionStart | HookSessionEnd;
+export interface AskOption {
+  label: string;
+  description?: string;
+}
+
+export interface AskQuestion {
+  question: string;
+  header?: string;
+  multiSelect: boolean;
+  options: AskOption[];
+}
+
+/** From the AskUserQuestion PreToolUse hook: ask these in Discord, or tell it to fall back to the terminal. */
+export interface AskRequest {
+  type: "ask_request";
+  request_id: string;
+  session_id: string;
+  questions: AskQuestion[];
+}
+
+/** To the waiting hook: question text -> chosen label(s), or `answers` omitted to use the terminal dialog. */
+export interface AskAnswer {
+  type: "ask_answer";
+  request_id: string;
+  answers?: Record<string, string>;
+}
+
+export type HookMessage = HookSessionStart | HookSessionEnd | AskRequest;
 export type ChannelToDaemon = ChannelHello | Reply | PermissionRequest;
 export type DaemonToChannel = Inbound | PermissionVerdict;
-export type Message = HookMessage | ChannelToDaemon | DaemonToChannel;
+export type Message = HookMessage | ChannelToDaemon | DaemonToChannel | AskAnswer;
 export type MessageType = Message["type"];
 
 export type ParseResult =
@@ -160,9 +187,57 @@ export function validateMessage(value: unknown): ParseResult {
         message: { type: value.type, request_id: s("request_id"), behavior: value.behavior },
       };
     }
+    case "ask_request": {
+      const m = missingString(value, ["request_id", "session_id"]);
+      if (m) return bad(m);
+      const questions = parseQuestions(value.questions);
+      if (!questions) return bad("questions");
+      return {
+        ok: true,
+        message: { type: value.type, request_id: s("request_id"), session_id: s("session_id"), questions },
+      };
+    }
+    case "ask_answer": {
+      const m = missingString(value, ["request_id"]);
+      if (m) return bad(m);
+      if (value.answers === undefined) return { ok: true, message: { type: value.type, request_id: s("request_id") } };
+      if (!isObj(value.answers) || !Object.values(value.answers).every((v) => typeof v === "string")) {
+        return bad("answers");
+      }
+      return {
+        ok: true,
+        message: {
+          type: value.type,
+          request_id: s("request_id"),
+          answers: { ...(value.answers as Record<string, string>) },
+        },
+      };
+    }
     default:
       return { ok: false, error: `unknown message type: ${JSON.stringify(value.type)}` };
   }
+}
+
+/** Validates AskUserQuestion's `questions` input; undefined when it is not usable. */
+export function parseQuestions(value: unknown): AskQuestion[] | undefined {
+  if (!Array.isArray(value) || value.length === 0) return undefined;
+  const out: AskQuestion[] = [];
+  for (const q of value) {
+    if (!isObj(q) || typeof q.question !== "string" || q.question === "" || !Array.isArray(q.options)) return undefined;
+    const options: AskOption[] = [];
+    for (const o of q.options) {
+      if (!isObj(o) || typeof o.label !== "string" || o.label === "") return undefined;
+      options.push(typeof o.description === "string" ? { label: o.label, description: o.description } : { label: o.label });
+    }
+    if (options.length === 0) return undefined;
+    out.push({
+      question: q.question,
+      ...(typeof q.header === "string" && q.header !== "" ? { header: q.header } : {}),
+      multiSelect: q.multiSelect === true,
+      options,
+    });
+  }
+  return out;
 }
 
 export function parseLine(line: string): ParseResult {

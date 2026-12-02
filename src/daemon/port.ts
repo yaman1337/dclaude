@@ -8,7 +8,15 @@ export interface ButtonSpec {
   style: ButtonStyleName;
 }
 
-export type SendPayload = Payload & { buttons?: ButtonSpec[] };
+export interface SelectSpec {
+  customId: string;
+  placeholder: string;
+  options: { label: string; value: string; description?: string }[];
+  minValues: number;
+  maxValues: number;
+}
+
+export type SendPayload = Payload & { buttons?: ButtonSpec[]; select?: SelectSpec };
 
 export interface ThreadMessageEvent {
   threadId: string;
@@ -25,6 +33,8 @@ export interface ButtonEvent {
   userId: string;
   userName: string;
   customId: string;
+  /** Chosen values when the component is a select menu. */
+  values?: string[];
   ack(text?: string, ephemeral?: boolean): Promise<void>;
 }
 

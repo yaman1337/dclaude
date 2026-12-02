@@ -5,7 +5,7 @@ import { Registry, type JoinEvent, type RegistryOptions, type RegistrySnapshot }
 import { chunkText, neutralizeMentions, threadTitle, TranscriptRenderer } from "../core/render.ts";
 import { parseLine, type TranscriptEvent } from "../core/transcript.ts";
 import { isAllowed, type Config } from "../shared/config.ts";
-import { sanitizeMeta, type Message, type PermissionRequest } from "../shared/protocol.ts";
+import { sanitizeMeta, type AskQuestion, type AskRequest, type Message, type PermissionRequest } from "../shared/protocol.ts";
 import { parsePermCustomId, permCustomId, ThreadGoneError, type ButtonEvent, type DiscordPort, type ThreadMessageEvent } from "./port.ts";
 import { SendQueue, type Payload, type SendQueueOptions } from "./sendQueue.ts";
 import { StatusLine, type StatusOptions } from "./status.ts";
@@ -47,7 +47,22 @@ interface LiveSession {
   reopening?: Promise<string | undefined>;
   /** Payloads waiting for a replacement post. */
   buffer: Payload[];
+  /** Whether the latest prompt came from Discord; questions are asked where the user is. */
+  lastPromptFromDiscord: boolean;
 }
+
+interface PendingAsk {
+  requestId: string;
+  connId: string;
+  sessionId: string;
+  threadId: string;
+  questions: AskQuestion[];
+  answers: (string | undefined)[];
+  messageIds: (string | undefined)[];
+}
+
+const ASK_PREFIX = "ask:";
+const ASK_BUTTON_MAX = 4;
 
 interface PendingPermission {
   sessionId: string;
@@ -95,6 +110,7 @@ export class Bridge {
   private readonly live = new Map<string, LiveSession>();
   private readonly pending = new Map<string, PendingPermission>();
   private readonly renderers = new Map<string, TranscriptRenderer>();
+  private readonly asks = new Map<string, PendingAsk>();
   private readonly noticeAt = new Map<string, number>();
   private readonly statePath: string;
   private readonly pollIntervalMs: number;
@@ -235,6 +251,12 @@ export class Bridge {
       case "reply":
         this.onReply(connId, msg.text).catch((err) => this.log(`reply failed: ${String(err)}`));
         return;
+      case "ask_request":
+        this.onAsk(connId, msg).catch((err) => {
+          this.log(`ask failed: ${String(err)}`);
+          this.send(connId, { type: "ask_answer", request_id: msg.request_id });
+        });
+        return;
       case "permission_request":
         this.onPermissionRequest(connId, msg).catch((err) => this.log(`permission request failed: ${String(err)}`));
         return;
@@ -244,6 +266,9 @@ export class Bridge {
   }
 
   private onClose(connId: string): void {
+    for (const ask of this.asks.values()) {
+      if (ask.connId === connId) void this.closeAsk(ask, undefined, "⌛ Answered in the terminal");
+    }
     const session = this.registry.removeByConn(connId);
     if (session) this.end(session.sessionId, "🔌 Session disconnected");
   }
@@ -270,6 +295,7 @@ export class Bridge {
       ready: Promise.resolve(undefined),
       caughtUp: false,
       buffer: [],
+      lastPromptFromDiscord: false,
       status: undefined as unknown as StatusLine,
     };
     state.status = new StatusLine(
@@ -351,6 +377,7 @@ export class Bridge {
     }
     for (const event of parseLine(line)) {
       if (state.caughtUp) this.trackStatus(state, event);
+      if (event.type === "user_prompt") state.lastPromptFromDiscord = event.isChannel;
       if (event.type === "user_prompt" && event.isChannel && this.registry.consumeEcho(sessionId, event.text)) continue;
       for (const payload of renderer.render(event)) this.emit(state, payload);
     }
@@ -419,6 +446,11 @@ export class Bridge {
     const state = this.liveByThread(threadId);
     const held = [...dropped, ...this.queue.drain(threadId)];
     for (const [requestId, p] of this.pending) if (p.threadId === threadId) this.pending.delete(requestId);
+    for (const ask of this.asks.values()) {
+      if (ask.threadId !== threadId) continue;
+      this.asks.delete(ask.requestId);
+      this.send(ask.connId, { type: "ask_answer", request_id: ask.requestId });
+    }
     const forgotten = this.registry.forgetThread(threadId);
     if (forgotten.length > 0) this.persist();
     if (!state) {
@@ -518,7 +550,7 @@ export class Bridge {
     this.pending.set(req.request_id, pending);
   }
 
-  private async resolveButtons(p: PendingPermission, label: string): Promise<void> {
+  private async resolveButtons(p: { threadId: string; messageId: string }, label: string): Promise<void> {
     try {
       await this.port.editButtonsResolved(p.threadId, p.messageId, label);
     } catch (err) {
@@ -526,12 +558,133 @@ export class Bridge {
     }
   }
 
+  /**
+   * AskUserQuestion, via its PreToolUse hook. The question is asked in Discord
+   * only when the user's latest prompt came from there; otherwise the hook is
+   * told to fall back to the terminal dialog straight away.
+   */
+  private async onAsk(connId: string, msg: AskRequest): Promise<void> {
+    const skip = () => void this.send(connId, { type: "ask_answer", request_id: msg.request_id });
+    const state = this.live.get(msg.session_id);
+    if (!state || !state.lastPromptFromDiscord) return skip();
+    await state.ready;
+    if (state.reopening) await state.reopening;
+    const threadId = state.threadId ?? (await this.reopen(state));
+    if (threadId === undefined) return skip();
+    await Promise.race([this.queue.idle(), Bun.sleep(this.permIdleTimeoutMs)]);
+    const ask: PendingAsk = {
+      requestId: msg.request_id,
+      connId,
+      sessionId: msg.session_id,
+      threadId,
+      questions: msg.questions,
+      answers: msg.questions.map(() => undefined),
+      messageIds: msg.questions.map(() => undefined),
+    };
+    this.asks.set(ask.requestId, ask);
+    state.status.setDetail("waiting for your answer");
+    for (const [i, q] of msg.questions.entries()) {
+      const last = i === msg.questions.length - 1;
+      const lines = [`🗳️ **${q.header ? `${q.header}: ` : ""}${q.question}**`];
+      if (i === 0) lines.push("-# Pick an option, or type your own answer in this thread.");
+      const terminal = { customId: `${ASK_PREFIX}${ask.requestId}:term`, label: "Answer in terminal", style: "secondary" as const };
+      const useButtons = !q.multiSelect && q.options.length <= ASK_BUTTON_MAX;
+      const buttons = useButtons
+        ? q.options.map((o, j) => ({ customId: `${ASK_PREFIX}${ask.requestId}:${i}:${j}`, label: o.label, style: "secondary" as const }))
+        : [];
+      if (last) buttons.push(terminal);
+      const { messageId } = await this.port.send(threadId, {
+        content: neutralizeMentions(lines.join("\n")),
+        ...(useButtons
+          ? {}
+          : {
+              select: {
+                customId: `${ASK_PREFIX}${ask.requestId}:${i}:sel`,
+                placeholder: q.multiSelect ? "Pick one or more" : "Pick one",
+                options: q.options.map((o, j) => ({
+                  label: o.label,
+                  value: String(j),
+                  ...(o.description ? { description: o.description } : {}),
+                })),
+                minValues: 1,
+                maxValues: q.multiSelect ? q.options.length : 1,
+              },
+            }),
+        ...(buttons.length > 0 ? { buttons } : {}),
+      });
+      ask.messageIds[i] = messageId;
+      if (!this.asks.has(ask.requestId)) {
+        await this.resolveButtons({ threadId, messageId }, "⌛ Answered in the terminal");
+        return;
+      }
+    }
+  }
+
+  private async onAskClick(e: ButtonEvent): Promise<void> {
+    const [, requestId = "", a = "", b] = e.customId.split(":");
+    const ask = this.asks.get(requestId);
+    if (!ask) {
+      await e.ack("This question was already answered.", true);
+      return;
+    }
+    const who = neutralizeMentions(e.userName);
+    if (a === "term") {
+      await e.ack();
+      await this.closeAsk(ask, undefined, `🖥 Moved to the terminal by ${who}`);
+      return;
+    }
+    const index = Number(a);
+    const q = ask.questions[index];
+    if (!q || ask.answers[index] !== undefined) {
+      await e.ack("This question was already answered.", true);
+      return;
+    }
+    const picks = b === "sel" ? (e.values ?? []).map(Number) : [Number(b)];
+    const labels = picks.flatMap((j) => (q.options[j] ? [q.options[j].label] : []));
+    if (labels.length === 0) {
+      await e.ack("That option isn't available.", true);
+      return;
+    }
+    await e.ack();
+    await this.answerAsk(ask, index, labels.join(", "), who);
+  }
+
+  private async answerAsk(ask: PendingAsk, index: number, answer: string, who: string): Promise<void> {
+    ask.answers[index] = answer;
+    const messageId = ask.messageIds[index];
+    if (messageId !== undefined) {
+      await this.resolveButtons({ threadId: ask.threadId, messageId }, neutralizeMentions(`✅ ${answer} — ${who}`));
+    }
+    if (ask.answers.every((x) => x !== undefined)) {
+      const answers: Record<string, string> = {};
+      ask.questions.forEach((q, i) => (answers[q.question] = ask.answers[i] ?? ""));
+      await this.closeAsk(ask, answers);
+    }
+  }
+
+  /** Hands the answers (or a terminal fallback) to the hook and resolves any unanswered question messages. */
+  private async closeAsk(ask: PendingAsk, answers: Record<string, string> | undefined, label?: string): Promise<void> {
+    if (!this.asks.delete(ask.requestId)) return;
+    this.send(ask.connId, { type: "ask_answer", request_id: ask.requestId, ...(answers ? { answers } : {}) });
+    this.live.get(ask.sessionId)?.status.setDetail(undefined);
+    if (label === undefined) return;
+    for (const [i, messageId] of ask.messageIds.entries()) {
+      if (messageId === undefined || ask.answers[i] !== undefined) continue;
+      await this.resolveButtons({ threadId: ask.threadId, messageId }, label);
+    }
+  }
+
   private async onButton(e: ButtonEvent): Promise<void> {
+    const isAsk = e.customId.startsWith(ASK_PREFIX);
     const parsed = parsePermCustomId(e.customId);
-    if (!parsed) return;
+    if (!parsed && !isAsk) return;
     if (!isAllowed(this.config, e.userId)) {
       this.log(`ignoring button click from non-allowlisted user ${e.userId}`);
       await e.ack("You're not allowed to answer this.", true);
+      return;
+    }
+    if (!parsed) {
+      await this.onAskClick(e);
       return;
     }
     const p = this.pending.get(parsed.requestId);
@@ -564,6 +717,14 @@ export class Bridge {
     if (!isAllowed(this.config, e.userId)) {
       this.log(`ignoring message from non-allowlisted user ${e.userId} in thread ${e.threadId}`);
       return;
+    }
+    const ask = [...this.asks.values()].find((a) => a.threadId === e.threadId);
+    if (ask) {
+      const index = ask.answers.findIndex((a) => a === undefined);
+      if (index !== -1) {
+        void this.answerAsk(ask, index, e.text, neutralizeMentions(e.userName));
+        return;
+      }
     }
     const session = this.registry.getByThread(e.threadId);
     if (session) {

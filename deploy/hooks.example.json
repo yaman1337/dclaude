@@ -21,6 +21,18 @@
           }
         ]
       }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "AskUserQuestion",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "__BUN_PATH__ run __REPO_DIR__/src/hooks/ask.ts",
+            "timeout": 1500
+          }
+        ]
+      }
     ]
   }
 }

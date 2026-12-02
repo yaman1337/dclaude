@@ -7,6 +7,7 @@ Three pieces work together:
 - **Daemon** (`src/daemon/`): one long-running process. It holds the only Discord gateway connection, tails each session's transcript and posts it to the forum.
 - **Channel MCP server** (`src/channel/`): Claude Code starts one per session as a channel. It forwards Discord messages and permission verdicts into the session. It has no tools: Claude answers in its normal response, which is mirrored from the transcript.
 - **Hooks** (`src/hooks/register.ts`): `SessionStart` / `SessionEnd` hooks that tell the daemon a session started (session id, transcript path, cwd) or ended.
+- **Question hook** (`src/hooks/ask.ts`): a `PreToolUse` hook on `AskUserQuestion` that lets you answer Claude's multiple-choice questions from Discord.
 
 ## Requirements
 
@@ -151,6 +152,18 @@ After:
           }
         ]
       }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "AskUserQuestion",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/path/to/bun run /path/to/claude-discord-bridge/src/hooks/ask.ts",
+            "timeout": 1500
+          }
+        ]
+      }
     ]
   }
 }
@@ -163,11 +176,14 @@ SETTINGS="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json"
 cp "$SETTINGS" "$SETTINGS.bak"
 jq -s '.[0] as $s | .[1].hooks as $h
   | $s | .hooks.SessionStart = ((.hooks.SessionStart // []) + $h.SessionStart)
-       | .hooks.SessionEnd   = ((.hooks.SessionEnd   // []) + $h.SessionEnd)' \
+       | .hooks.SessionEnd   = ((.hooks.SessionEnd   // []) + $h.SessionEnd)
+       | .hooks.PreToolUse   = ((.hooks.PreToolUse   // []) + $h.PreToolUse)' \
   "$SETTINGS.bak" /tmp/discord-bridge-hooks.json > "$SETTINGS"
 ```
 
-The hook script always exits 0 and gives up after 500 ms. If the daemon isn't running, sessions start as usual with no delay.
+The session hook script always exits 0 and gives up after 500 ms. If the daemon isn't running, sessions start as usual with no delay.
+
+The `AskUserQuestion` hook (`src/hooks/ask.ts`) prints nothing unless the question was answered in Discord, so Claude Code shows its usual terminal dialog whenever the daemon is down or you're at the terminal. It waits at most 20 minutes (`BRIDGE_ASK_WAIT_MS`); keep the hook's `timeout` above that.
 
 ### 3c. The `cc` launcher
 
@@ -237,8 +253,9 @@ Only one daemon can run per state directory. Stop the launchd job before you run
    - tool calls appear with 🔧
    - tool results appear as `↳ result`. Results longer than 1500 characters are cut short, and the full output is attached as `tool-result-<id>.txt`.
 5. Reply in the post to send Claude a prompt. Claude gets it as a channel message and answers in its normal response, which is mirrored like everything else.
-6. When Claude asks for permission to use a tool, the post gets a `🔐 Permission needed: <tool>` message with **Allow** / **Deny** buttons. The terminal prompt is still there too, and whichever answer arrives first is the one that counts. Once a button is used, the message is labelled `✅ Allowed by <name>` or `❌ Denied by <name>`. If the session ends first, it's labelled `⌛ Expired`. If you answer in the terminal, the buttons are not removed. A later click still adds the `✅`/`❌` label and sends a verdict, but Claude Code has already applied your terminal answer and should ignore it.
-7. When the session ends, the post gets `🔴 Session ended`. If the session's channel connection drops without a clean end, it gets `🔌 Session disconnected` instead.
+6. When Claude asks you a multiple-choice question (`AskUserQuestion`) and your latest prompt came from Discord, the question is asked in the post: buttons for each option (a menu for multi-select), **Answer in terminal** to hand it back, or type your own answer in the thread. Claude Code then skips its terminal dialog. If your latest prompt was typed in the terminal, the question appears only in the terminal, as usual. While the question waits on Discord, the terminal shows the hook running and has no dialog.
+7. When Claude asks for permission to use a tool, the post gets a `🔐 Permission needed: <tool>` message with **Allow** / **Deny** buttons. The terminal prompt is still there too, and whichever answer arrives first is the one that counts. Once a button is used, the message is labelled `✅ Allowed by <name>` or `❌ Denied by <name>`. If the session ends first, it's labelled `⌛ Expired`. If you answer in the terminal, the buttons are not removed. A later click still adds the `✅`/`❌` label and sends a verdict, but Claude Code has already applied your terminal answer and should ignore it.
+8. When the session ends, the post gets `🔴 Session ended`. If the session's channel connection drops without a clean end, it gets `🔌 Session disconnected` instead.
 
 Other status messages:
 

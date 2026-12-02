@@ -11,7 +11,9 @@ import {
   HTTPError,
   MessageFlags,
   RateLimitError,
+  StringSelectMenuBuilder,
   type ButtonInteraction,
+  type StringSelectMenuInteraction,
   type ForumChannel,
   type Interaction,
   type Message,
@@ -24,6 +26,7 @@ import {
   type ButtonEvent,
   type ButtonSpec,
   type ButtonStyleName,
+  type SelectSpec,
   type DiscordPort,
   type SendPayload,
   type ThreadMessageEvent,
@@ -83,15 +86,43 @@ function toAttachments(files: Payload["files"]): AttachmentBuilder[] {
 
 function toButtonRow(buttons: ButtonSpec[]): ActionRowBuilder<ButtonBuilder> {
   return new ActionRowBuilder<ButtonBuilder>().addComponents(
-    buttons.map((b) => new ButtonBuilder().setCustomId(b.customId).setLabel(b.label).setStyle(STYLES[b.style])),
+    buttons.map((b) =>
+      new ButtonBuilder().setCustomId(b.customId).setLabel(clip(b.label, BUTTON_LABEL_LIMIT)).setStyle(STYLES[b.style]),
+    ),
   );
+}
+
+const BUTTON_LABEL_LIMIT = 80;
+const SELECT_TEXT_LIMIT = 100;
+
+function clip(text: string, max: number): string {
+  return text.length <= max ? text : `${text.slice(0, max - 1)}…`;
+}
+
+function toSelectRow(spec: SelectSpec): ActionRowBuilder<StringSelectMenuBuilder> {
+  const menu = new StringSelectMenuBuilder()
+    .setCustomId(spec.customId)
+    .setPlaceholder(clip(spec.placeholder, SELECT_TEXT_LIMIT))
+    .setMinValues(spec.minValues)
+    .setMaxValues(spec.maxValues)
+    .addOptions(
+      spec.options.map((o) => ({
+        label: clip(o.label, SELECT_TEXT_LIMIT),
+        value: o.value,
+        ...(o.description ? { description: clip(o.description, SELECT_TEXT_LIMIT) } : {}),
+      })),
+    );
+  return new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(menu);
 }
 
 function toMessageOptions(payload: SendPayload): MessageCreateOptions {
   const options: MessageCreateOptions = { allowedMentions: { parse: [] } };
   if (payload.content !== undefined && payload.content.length > 0) options.content = payload.content;
   if (payload.files && payload.files.length > 0) options.files = toAttachments(payload.files);
-  if (payload.buttons && payload.buttons.length > 0) options.components = [toButtonRow(payload.buttons)];
+  const rows: (ActionRowBuilder<ButtonBuilder> | ActionRowBuilder<StringSelectMenuBuilder>)[] = [];
+  if (payload.select) rows.push(toSelectRow(payload.select));
+  if (payload.buttons && payload.buttons.length > 0) rows.push(toButtonRow(payload.buttons));
+  if (rows.length > 0) options.components = rows;
   return options;
 }
 
@@ -217,19 +248,21 @@ export class DiscordJsPort implements DiscordPort {
   }
 
   private handleInteraction(interaction: Interaction): void {
-    if (!interaction.isButton() || !interaction.customId.startsWith("perm:")) return;
+    if (!interaction.isButton() && !interaction.isStringSelectMenu()) return;
+    if (!interaction.customId.startsWith("perm:") && !interaction.customId.startsWith("ask:")) return;
     const event: ButtonEvent = {
       threadId: interaction.channelId,
       messageId: interaction.message.id,
       userId: interaction.user.id,
       userName: interaction.user.displayName,
       customId: interaction.customId,
+      ...(interaction.isStringSelectMenu() ? { values: [...interaction.values] } : {}),
       ack: (text, ephemeral) => this.ack(interaction, text, ephemeral),
     };
     for (const cb of this.buttonCallbacks) cb(event);
   }
 
-  private async ack(interaction: ButtonInteraction, text?: string, ephemeral?: boolean): Promise<void> {
+  private async ack(interaction: ButtonInteraction | StringSelectMenuInteraction, text?: string, ephemeral?: boolean): Promise<void> {
     await wrapped(async () => {
       if (text !== undefined) {
         await interaction.reply({

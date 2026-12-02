@@ -122,6 +122,7 @@ const FAST: BridgeDeps = {
   pollIntervalMs: 20,
   endGraceMs: 30,
   persistIntervalMs: 10,
+  backfillTurns: 100,
   isAlive: () => false,
   log: () => {},
 };
@@ -439,18 +440,21 @@ describe("Bridge", () => {
     await waitFor(() => port.text(threadId).includes("🔌 Session disconnected"));
   });
 
-  test("a rebind ends the previous session and opens a thread for the new one", async () => {
+  test("a rebind in the same claude process keeps the post and routes to the new session", async () => {
     const port = new FakePort();
     await startBridge(port);
     const { client, threadId } = await joined(port, "sess-a", 4001, transcript("a"));
     await waitFor(() => port.text(threadId).includes("Hello from the channel"));
 
-    await hookStart("sess-b", 4001, transcript("b"));
-    await waitFor(() => port.posts.length === 2);
-    const next = port.posts[1]!.threadId;
-    await waitFor(() => port.text(threadId).includes("🔴 Session ended"));
+    const pathB = join(dir, "b.jsonl");
+    writeFileSync(pathB, userLine("first prompt of b"));
+    await hookStart("sess-b", 4001, pathB);
+    await waitFor(() => port.text(threadId).includes("first prompt of b"));
+    expect(port.posts).toHaveLength(1);
+    expect(port.text(threadId)).toContain("🔁 Switched to session `sess-b`");
+    expect(port.text(threadId)).not.toContain("🔴 Session ended");
 
-    port.message(next, "to new session");
+    port.message(threadId, "to new session");
     await waitFor(() => client.received.length === 1);
     expect(client.received[0]).toMatchObject({ type: "inbound", content: "to new session" });
   });
@@ -551,6 +555,37 @@ describe("Bridge", () => {
     expect(occurrences(text, "while disconnected")).toBe(1);
     expect(occurrences(text, "Hello from the channel")).toBe(1);
     expect(port.posts).toHaveLength(1);
+  });
+});
+
+describe("Bridge history backfill", () => {
+  test("a new post mirrors only the last N prompts of existing history", async () => {
+    const port = new FakePort();
+    await startBridge(port, { backfillTurns: 1 });
+    const path = join(dir, "long.jsonl");
+    writeFileSync(path, [userLine("old one"), assistantLine("old answer"), userLine("latest prompt"), assistantLine("latest answer")].join(""));
+    const { threadId } = await joined(port, "sess-a", 4001, path);
+    await waitFor(() => port.text(threadId).includes("latest answer"));
+    const text = port.text(threadId);
+    expect(text).toContain("⏪ Earlier history not shown");
+    expect(text).not.toContain("old one");
+    expect(text).not.toContain("old answer");
+  });
+
+  test("an end then start in the same process keeps the post without an end note", async () => {
+    const port = new FakePort();
+    await startBridge(port);
+    const { threadId } = await joined(port, "sess-a", 4001, transcript("a"));
+    await waitFor(() => port.text(threadId).includes("Hello from the channel"));
+    const c = await connect();
+    c.send({ type: "hook_session_end", session_id: "sess-a" });
+    const pathB = join(dir, "b.jsonl");
+    writeFileSync(pathB, "");
+    await hookStart("sess-b", 4001, pathB);
+    await waitFor(() => port.text(threadId).includes("🔁 Switched"));
+    await Bun.sleep(80);
+    expect(port.posts).toHaveLength(1);
+    expect(port.text(threadId)).not.toContain("🔴 Session ended");
   });
 });
 

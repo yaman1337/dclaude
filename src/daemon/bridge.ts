@@ -9,6 +9,7 @@ import { parsePermCustomId, permCustomId, type ButtonEvent, type DiscordPort, ty
 import { SendQueue, type SendQueueOptions } from "./sendQueue.ts";
 import type { SocketHandlers, SocketServer } from "./socket.ts";
 import { Tailer } from "./tailer.ts";
+import { backfillStart } from "./backfill.ts";
 
 export interface BridgeDeps {
   queue?: SendQueueOptions;
@@ -23,10 +24,13 @@ export interface BridgeDeps {
   /** Liveness check for persisted Claude pids; dead ones are pruned at startup. */
   isAlive?: (pid: number) => boolean;
   persistIntervalMs?: number;
+  /** User turns of existing history mirrored into a new post; older history is skipped. */
+  backfillTurns?: number;
 }
 
 interface LiveSession {
   sessionId: string;
+  claudePid: number;
   ready: Promise<string | undefined>;
   threadId?: string;
   tailer?: Tailer;
@@ -85,6 +89,7 @@ export class Bridge {
   private readonly noticeIntervalMs: number;
   private readonly permIdleTimeoutMs: number;
   private readonly persistIntervalMs: number;
+  private readonly backfillTurns: number;
   private persistTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly now: () => number;
   private readonly log: (msg: string) => void;
@@ -101,6 +106,7 @@ export class Bridge {
     this.noticeIntervalMs = deps.noticeIntervalMs ?? 60_000;
     this.permIdleTimeoutMs = deps.permIdleTimeoutMs ?? 10_000;
     this.persistIntervalMs = deps.persistIntervalMs ?? 1000;
+    this.backfillTurns = deps.backfillTurns ?? 3;
     this.now = deps.now ?? Date.now;
     this.log = deps.log ?? defaultLog;
     this.registry = Registry.fromJSON(this.loadSnapshot(), deps.registry);
@@ -230,9 +236,14 @@ export class Bridge {
       return;
     }
     this.log(`session ${session.sessionId} joined (pid ${session.claudePid})`);
-    const state: LiveSession = { sessionId: session.sessionId, ready: Promise.resolve(undefined) };
+    const sibling = this.takeEndingSibling(session.claudePid);
+    const state: LiveSession = {
+      sessionId: session.sessionId,
+      claudePid: session.claudePid,
+      ready: Promise.resolve(undefined),
+    };
     this.live.set(session.sessionId, state);
-    state.ready = this.attach(state, session.cwd, session.transcriptPath, event.restored === true).catch((err) => {
+    state.ready = this.attach(state, session.cwd, session.transcriptPath, event.restored === true, sibling).catch((err) => {
       this.log(`failed to attach session ${session.sessionId}: ${String(err)}`);
       return undefined;
     });
@@ -243,11 +254,16 @@ export class Bridge {
     cwd: string,
     transcriptPath: string,
     restored: boolean,
+    sibling?: LiveSession,
   ): Promise<string | undefined> {
     const { sessionId } = state;
     let threadId = this.registry.getPersistedThread(sessionId);
     const reused = threadId !== undefined;
-    if (threadId === undefined) {
+    const inherited = threadId === undefined && sibling ? await sibling.ready : undefined;
+    if (inherited !== undefined) {
+      threadId = inherited;
+      this.queue.enqueue(threadId, { content: `🔁 Switched to session \`${sessionId.slice(0, 8)}\`` });
+    } else if (threadId === undefined) {
       const name = (basename(cwd) || cwd).replace(/`/g, "ˋ");
       const post = await this.port.createPost(threadTitle(cwd, new Date(this.now())), {
         content: neutralizeMentions(`🟢 Session started in \`${name}\``),
@@ -259,6 +275,17 @@ export class Bridge {
     this.persist();
     if (this.live.get(sessionId) !== state || this.stopped) return threadId;
     if (reused) this.queue.enqueue(threadId, { content: restored ? "🟢 Bridge reconnected" : "🟢 Session resumed" });
+    let from: "end" | number = reused ? (this.registry.getOffset(sessionId) ?? "end") : 0;
+    if (!reused) {
+      const start = await backfillStart(transcriptPath, this.backfillTurns);
+      from = start.offset;
+      if (start.skipped) {
+        this.queue.enqueue(threadId, {
+          content: `⏪ Earlier history not shown; mirroring from the last ${this.backfillTurns} prompts.`,
+        });
+      }
+      if (this.live.get(sessionId) !== state || this.stopped) return threadId;
+    }
     const thread = threadId;
     const tailer = new Tailer(
       transcriptPath,
@@ -268,7 +295,7 @@ export class Bridge {
         this.schedulePersist();
       },
       {
-        from: reused ? (this.registry.getOffset(sessionId) ?? "end") : "start",
+        from,
         pollIntervalMs: this.pollIntervalMs,
         onError: (err) => this.log(`tailer for ${sessionId}: ${String(err)}`),
       },
@@ -292,17 +319,37 @@ export class Bridge {
     state.ending = { note, timer: setTimeout(() => void this.finalize(state, note), this.endGraceMs) };
   }
 
-  private async finalize(state: LiveSession, note: string): Promise<void> {
+  /**
+   * `/resume` or `/clear` inside a running claude ends one session and starts
+   * another in the same process; the new one keeps the old post instead of
+   * opening a second one.
+   */
+  private takeEndingSibling(claudePid: number): LiveSession | undefined {
+    for (const state of this.live.values()) {
+      if (state.claudePid !== claudePid || !state.ending) continue;
+      clearTimeout(state.ending.timer);
+      void this.retire(state);
+      return state;
+    }
+    return undefined;
+  }
+
+  private async retire(state: LiveSession): Promise<string | undefined> {
     if (this.live.get(state.sessionId) === state) this.live.delete(state.sessionId);
     state.tailer?.stop();
     const threadId = await state.ready;
     state.tailer?.stop();
-    if (threadId !== undefined) this.queue.enqueue(threadId, { content: note });
     for (const [requestId, p] of this.pending) {
       if (p.sessionId !== state.sessionId) continue;
       this.pending.delete(requestId);
       await this.resolveButtons(p, "⌛ Expired");
     }
+    return threadId;
+  }
+
+  private async finalize(state: LiveSession, note: string): Promise<void> {
+    const threadId = await this.retire(state);
+    if (threadId !== undefined) this.queue.enqueue(threadId, { content: note });
   }
 
   private async threadFor(connId: string): Promise<{ sessionId: string; threadId: string } | undefined> {

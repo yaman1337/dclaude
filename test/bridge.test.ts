@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { appendFileSync, copyFileSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Socket } from "bun";
 import type { RegistrySnapshot } from "../src/core/registry.ts";
@@ -638,6 +638,33 @@ describe("Bridge deleted posts and status line", () => {
     appendFileSync(path, JSON.stringify({ type: "system", subtype: "turn_duration", durationMs: 65_000 }) + "\n");
     await waitFor(() => port.text(threadId).includes("✻ Thought for 1m 5s"));
     expect(port.text(threadId)).not.toContain("✻ Thinking…");
+  });
+});
+
+describe("Bridge subagents", () => {
+  test("mirrors a subagent's tool calls and posts its report when it finishes", async () => {
+    const port = new FakePort();
+    await startBridge(port);
+    const { threadId } = await joined(port, "sess-a", 4001, transcript("a"));
+    await waitFor(() => port.text(threadId).includes("Hello from the channel"));
+
+    const sub = join(dir, "sess-a", "subagents");
+    mkdirSync(sub, { recursive: true });
+    const metaPath = join(sub, "agent-x1.meta.json");
+    writeFileSync(metaPath, JSON.stringify({ agentType: "harness:harness-verifier", description: "Verify P1", finished: false }));
+    const tool = (name: string, input: unknown, ts: string) =>
+      JSON.stringify({
+        isSidechain: true,
+        type: "assistant",
+        timestamp: ts,
+        message: { role: "assistant", content: [{ type: "tool_use", id: `t-${name}`, name, input }] },
+      }) + "\n";
+    writeFileSync(join(sub, "agent-x1.jsonl"), tool("Read", { file_path: "/a/b.ts" }, "2026-01-01T00:00:00Z"));
+    await waitFor(() => port.text(threadId).includes("-# ↳ 🤖 *Verify P1* · 📄 **Read** `/a/b.ts`"));
+
+    appendFileSync(join(sub, "agent-x1.jsonl"), tool("SubagentHandback", { message: "Verdict: PASS" }, "2026-01-01T00:01:30Z"));
+    writeFileSync(metaPath, JSON.stringify({ agentType: "harness:harness-verifier", description: "Verify P1", finished: true }));
+    await waitFor(() => port.text(threadId).includes("**✅ harness-verifier finished** · Verify P1 · 1m 30s\nVerdict: PASS"));
   });
 });
 

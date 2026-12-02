@@ -131,4 +131,31 @@ describe("StatusLine", () => {
     await h.status.stop();
     expect(h.port.log).toHaveLength(2);
   });
+
+  test("keeps running while subagents work after the turn ends, then ends with a footer", async () => {
+    const h = setup({ footerAfterMs: 0 });
+    h.status.busy(undefined);
+    await h.flush();
+    h.status.setAgents(2);
+    await h.flush();
+    expect(h.port.log.at(-1)).toBe("edit t1 m1 -# ✻ Thinking… (0s · 2 agents running)");
+    h.status.idle(5000);
+    await h.flush();
+    expect(h.status.active).toBe(true);
+    expect(h.footers).toEqual([]);
+    h.status.setAgents(0);
+    await h.flush();
+    expect(h.status.active).toBe(false);
+    expect(h.footers).toHaveLength(1);
+  });
+
+  test("a background agent starting while idle turns the line on", async () => {
+    const h = setup();
+    h.status.setAgents(1);
+    await h.flush();
+    expect(h.port.log.at(-1)).toBe("send t1 m1 -# ✻ Thinking… (0s · 1 agent running)");
+    h.status.setAgents(0);
+    await h.flush();
+    expect(h.status.active).toBe(false);
+  });
 });

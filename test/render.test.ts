@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { chunkText, formatTables, neutralizeMentions, renderEvent, threadTitle, TranscriptRenderer } from "../src/core/render.ts";
+import { chunkText, formatTables, neutralizeMentions, renderEvent, renderSubagentFinish, threadTitle, TranscriptRenderer } from "../src/core/render.ts";
 import type { TranscriptEvent } from "../src/core/transcript.ts";
 
 function contents(event: TranscriptEvent, opts?: Parameters<typeof renderEvent>[1]): string[] {
@@ -290,5 +290,29 @@ describe("formatTables", () => {
   test("leaves pipes inside code fences and lone pipe lines alone", () => {
     const md = "```\n| a | b |\n|---|---|\n```\n| not a table |";
     expect(formatTables(md)).toBe(md);
+  });
+});
+
+describe("subagent rendering", () => {
+  test("toolLine is a single line and hides bookkeeping tools", () => {
+    const r = new TranscriptRenderer({ home: "/Users/me" });
+    expect(r.toolLine("Read", { file_path: "/Users/me/a.ts" })).toBe("📄 **Read** `~/a.ts`");
+    expect(r.toolLine("Bash", { command: "ls\npwd", description: "List" })).toBe("💻 **Bash** `List`");
+    expect(r.toolLine("Bash", { command: "ls\npwd" })).toBe("💻 **Bash** `ls`");
+    expect(r.toolLine("SubagentHandback", { message: "x" })).toBeUndefined();
+  });
+
+  test("finish block has a header and the report as normal text; long reports are attached", () => {
+    expect(renderSubagentFinish("verifier", "check P1", "2m 10s", "All **good**")).toEqual([
+      { content: "**✅ verifier finished** · check P1 · 2m 10s\nAll **good**", spaced: true },
+    ]);
+    const long = renderSubagentFinish("v", "d", undefined, "x".repeat(5000), 100);
+    expect(long.at(-1)?.files?.[0]?.name).toBe("agent-report.md");
+  });
+
+  test("Agent results are left to the subagent finish block", () => {
+    const r = new TranscriptRenderer();
+    r.render({ type: "tool_call", id: "a", name: "Agent", input: { description: "d" } });
+    expect(r.render({ type: "tool_result", toolUseId: "a", text: "Async agent launched", isError: false })).toEqual([]);
   });
 });

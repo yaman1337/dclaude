@@ -26,14 +26,19 @@ function isObj(v: unknown): v is Obj {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
-export function parseLine(line: string): TranscriptEvent[] {
+export interface ParseOptions {
+  /** Subagent transcripts are all sidechain entries; read them anyway. */
+  sidechain?: boolean;
+}
+
+export function parseLine(line: string, opts: ParseOptions = {}): TranscriptEvent[] {
   let entry: unknown;
   try {
     entry = JSON.parse(line);
   } catch {
     return [];
   }
-  if (!isObj(entry) || entry.isSidechain === true) return [];
+  if (!isObj(entry) || (entry.isSidechain === true && !opts.sidechain)) return [];
   if (entry.type === "system" && entry.subtype === "turn_duration") {
     const ms = entry.durationMs;
     return [{ type: "turn_end", interrupted: false, ...(typeof ms === "number" && ms >= 0 ? { durationMs: ms } : {}) }];

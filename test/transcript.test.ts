@@ -22,7 +22,7 @@ function assistant(content: unknown, extra: Record<string, unknown> = {}): strin
 
 describe("fixture", () => {
   test("parses to the expected event stream", () => {
-    expect(lines.flatMap(parseLine)).toEqual<TranscriptEvent[]>([
+    expect(lines.flatMap((l) => parseLine(l))).toEqual<TranscriptEvent[]>([
       { type: "user_prompt", text: "Please list the files in the project.", isChannel: false },
       { type: "assistant_text", text: "Here is a short placeholder answer." },
       {

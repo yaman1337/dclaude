@@ -2,13 +2,14 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { Registry, type JoinEvent, type RegistryOptions, type RegistrySnapshot } from "../core/registry.ts";
-import { chunkText, neutralizeMentions, threadTitle, TranscriptRenderer } from "../core/render.ts";
+import { chunkText, neutralizeMentions, renderSubagentFinish, threadTitle, TranscriptRenderer } from "../core/render.ts";
 import { parseLine, type TranscriptEvent } from "../core/transcript.ts";
 import { isAllowed, type Config } from "../shared/config.ts";
 import { sanitizeMeta, type AskQuestion, type AskRequest, type Message, type PermissionRequest } from "../shared/protocol.ts";
 import { parsePermCustomId, permCustomId, ThreadGoneError, type ButtonEvent, type DiscordPort, type ThreadMessageEvent } from "./port.ts";
 import { SendQueue, type Payload, type SendQueueOptions } from "./sendQueue.ts";
-import { StatusLine, type StatusOptions } from "./status.ts";
+import { formatDuration, StatusLine, type StatusOptions } from "./status.ts";
+import { subagentDir, SubagentWatcher, type Subagent } from "./subagents.ts";
 import type { SocketHandlers, SocketServer } from "./socket.ts";
 import { Tailer } from "./tailer.ts";
 import { backfillStart } from "./backfill.ts";
@@ -39,6 +40,7 @@ interface LiveSession {
   ready: Promise<string | undefined>;
   threadId?: string;
   tailer?: Tailer;
+  subagents?: SubagentWatcher;
   ending?: { note: string; timer: ReturnType<typeof setTimeout> };
   status: StatusLine;
   /** Lines replayed on attach are history; only later lines drive the status line. */
@@ -181,6 +183,7 @@ export class Bridge {
     for (const state of this.live.values()) {
       if (state.ending) clearTimeout(state.ending.timer);
       state.tailer?.stop();
+      state.subagents?.stop();
       await state.status.stop();
     }
     this.live.clear();
@@ -365,16 +368,48 @@ export class Bridge {
     state.tailer = tailer;
     await tailer.start();
     state.caughtUp = true;
+    if (this.live.get(sessionId) !== state || this.stopped) return threadId;
+    const watcher = new SubagentWatcher(
+      subagentDir(transcriptPath, sessionId),
+      {
+        onEvent: (agent, event) => {
+          state.status.touch();
+          if (event.type !== "tool_call") return;
+          const line = this.rendererFor(sessionId).toolLine(event.name, event.input);
+          if (line) this.emit(state, { content: `-# ↳ 🤖 *${this.agentLabel(agent)}* · ${line}` });
+        },
+        onFinish: (agent) => {
+          const duration =
+            agent.firstAt !== undefined && agent.lastAt !== undefined ? formatDuration(agent.lastAt - agent.firstAt) : undefined;
+          for (const payload of renderSubagentFinish(agent.agentType, this.agentLabel(agent), duration, agent.report)) {
+            this.emit(state, payload);
+          }
+        },
+        onCountChange: (running) => state.status.setAgents(running),
+      },
+      { pollIntervalMs: this.pollIntervalMs, log: (m) => this.log(m) },
+    );
+    state.subagents = watcher;
+    await watcher.start();
     return threadId;
   }
 
-  private onLine(state: LiveSession, line: string): void {
-    const { sessionId } = state;
+  private rendererFor(sessionId: string): TranscriptRenderer {
     let renderer = this.renderers.get(sessionId);
     if (!renderer) {
       renderer = new TranscriptRenderer({ home: homedir() });
       this.renderers.set(sessionId, renderer);
     }
+    return renderer;
+  }
+
+  private agentLabel(agent: Subagent): string {
+    return neutralizeMentions(agent.description.replace(/[*_`~|]/g, "").replace(/\s+/g, " ").slice(0, 80));
+  }
+
+  private onLine(state: LiveSession, line: string): void {
+    const { sessionId } = state;
+    const renderer = this.rendererFor(sessionId);
     for (const event of parseLine(line)) {
       if (state.caughtUp) this.trackStatus(state, event);
       if (event.type === "user_prompt") state.lastPromptFromDiscord = event.isChannel;
@@ -491,6 +526,7 @@ export class Bridge {
     state.tailer?.stop();
     await state.ready;
     state.tailer?.stop();
+    state.subagents?.stop();
     await state.status.stop();
     const threadId = state.reopening ? await state.reopening : state.threadId;
     this.renderers.delete(state.sessionId);

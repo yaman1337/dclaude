@@ -44,6 +44,11 @@ export class Tailer {
     return this.schedule();
   }
 
+  /** Reads whatever has been appended since the last read. */
+  poll(): Promise<void> {
+    return this.schedule();
+  }
+
   stop(): void {
     this.stopped = true;
     if (this.timer) clearInterval(this.timer);

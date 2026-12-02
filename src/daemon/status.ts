@@ -66,6 +66,9 @@ export class StatusLine {
   private messageId: string | undefined;
   private messageThread: string | undefined;
   private buried = false;
+  private agents = 0;
+  /** The main turn ended while subagents were still running. */
+  private idlePending = false;
   private timer: ReturnType<typeof setInterval> | undefined;
   private chain: Promise<void> = Promise.resolve();
   private readonly tickMs: number;
@@ -96,6 +99,7 @@ export class StatusLine {
   /** A turn is running: a prompt arrived or Claude produced output. */
   busy(detail?: string): void {
     this.lastActivity = this.now();
+    this.idlePending = false;
     if (detail !== undefined) this.detail = detail;
     if (this.startedAt !== undefined) return;
     this.startedAt = this.now();
@@ -114,9 +118,36 @@ export class StatusLine {
     if (this.messageId !== undefined && threadId === this.messageThread) this.buried = true;
   }
 
+  /** Something happened (e.g. a subagent wrote a line); keeps the stale timer from firing. */
+  touch(): void {
+    this.lastActivity = this.now();
+  }
+
+  /** Number of running subagents; the line keeps going until they finish too. */
+  setAgents(count: number): void {
+    const was = this.agents;
+    this.agents = count;
+    if (count > 0 && !this.active) {
+      this.busy(undefined);
+      this.idlePending = true;
+      return;
+    }
+    if (count === 0 && this.idlePending) {
+      this.idlePending = false;
+      this.idle();
+      return;
+    }
+    if (count !== was && this.active) this.enqueue(() => this.tick());
+  }
+
   /** The turn ended. `durationMs` comes from the transcript when it is known. */
   idle(durationMs?: number, interrupted = false): void {
     if (this.startedAt === undefined) return;
+    if (this.agents > 0 && !interrupted) {
+      this.idlePending = true;
+      this.detail = undefined;
+      return;
+    }
     const elapsed = durationMs ?? this.now() - this.startedAt;
     const verb = this.verb;
     this.startedAt = undefined;
@@ -155,6 +186,7 @@ export class StatusLine {
   private text(): string {
     const elapsed = formatDuration(this.now() - (this.startedAt ?? this.now()));
     const parts = [elapsed, ...(this.detail ? [this.detail] : [])];
+    if (this.agents > 0) parts.push(`${this.agents} agent${this.agents === 1 ? "" : "s"} running`);
     return `-# ✻ ${this.verb}… (${parts.join(" · ")})`;
   }
 
@@ -162,6 +194,7 @@ export class StatusLine {
     if (this.startedAt === undefined) return;
     if (this.now() - this.lastActivity >= this.staleAfterMs) {
       this.log("status: no activity, clearing");
+      this.agents = 0;
       this.idle(undefined, false);
       return;
     }

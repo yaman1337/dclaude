@@ -138,7 +138,7 @@ export function formatTables(text: string): string {
 }
 
 /** Tools whose calls and results are bookkeeping, not conversation. */
-const HIDDEN_TOOL_RE = /^(?:ToolSearch|mcp__discord-bridge__.+)$/;
+const HIDDEN_TOOL_RE = /^(?:ToolSearch|SubagentHandback|mcp__discord-bridge__.+)$/;
 
 const TOOL_STYLE: Record<string, { icon: string; key?: string }> = {
   Read: { icon: "📄", key: "file_path" },
@@ -158,7 +158,7 @@ const TOOL_STYLE: Record<string, { icon: string; key?: string }> = {
 };
 
 /** Successful results of these tools add nothing the call line didn't say. */
-const QUIET_RESULTS = new Set(["Edit", "MultiEdit", "Write", "NotebookEdit", "TodoWrite", "Skill"]);
+const QUIET_RESULTS = new Set(["Edit", "MultiEdit", "Write", "NotebookEdit", "TodoWrite", "Skill", "Agent", "Task"]);
 /** Successful results of these are summarised as a line count. */
 const COUNTED_RESULTS: Record<string, string> = { Read: "lines", Grep: "lines", Glob: "files" };
 
@@ -267,6 +267,19 @@ export class TranscriptRenderer {
     }
   }
 
+  /** One-line summary of a tool call, without the subtext marker; undefined for hidden tools. */
+  toolLine(name: string, input: unknown): string | undefined {
+    if (HIDDEN_TOOL_RE.test(name)) return undefined;
+    const style = TOOL_STYLE[name];
+    const head = `${style?.icon ?? (name.startsWith("mcp__") ? "🔌" : "🔧")} **${prettyName(name)}**`;
+    let detail: string | undefined;
+    if (name === "Bash") detail = field(input, "description") ?? field(input, "command");
+    else if (name === "TodoWrite") detail = undefined;
+    else detail = (style?.key ? field(input, style.key) : undefined) ?? (compactArgs(input) || undefined);
+    if (!detail) return head;
+    return `${head} ${inlineCode(truncate(this.path(detail.split("\n")[0] ?? ""), 120))}`;
+  }
+
   private path(text: string): string {
     return this.home && text.startsWith(`${this.home}/`) ? `~${text.slice(this.home.length)}` : text;
   }
@@ -323,6 +336,24 @@ export class TranscriptRenderer {
 /** Stateless rendering of a single event; tool results render without knowing their tool. */
 export function renderEvent(event: TranscriptEvent, opts: RenderOptions = {}): Payload[] {
   return new TranscriptRenderer(opts).render(event);
+}
+
+/** The block posted when a subagent finishes: a header line, then its report as normal text. */
+export function renderSubagentFinish(
+  agentType: string,
+  description: string,
+  duration: string | undefined,
+  report: string | undefined,
+  limit = 3000,
+): Payload[] {
+  const header = `**✅ ${agentType} finished** · ${description}${duration ? ` · ${duration}` : ""}`;
+  const body = report?.trim() ? formatTables(report.trim()) : "";
+  if (body.length <= limit) return toPayloads(body ? `${header}\n${body}` : header, true);
+  const preview = body.slice(0, sliceSafe(body, limit));
+  const payloads = toPayloads(`${header}\n${preview}\n${subtext("… full report attached")}`, true);
+  const last = payloads[payloads.length - 1];
+  if (last) last.files = [{ name: "agent-report.md", data: report ?? "" }];
+  return payloads;
 }
 
 export function threadTitle(cwd: string, date: Date = new Date()): string {

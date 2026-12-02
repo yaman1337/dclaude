@@ -82,12 +82,24 @@ describe("user entries", () => {
       "<bash-stdout>out</bash-stdout><bash-stderr></bash-stderr>",
       "<task-notification>\n<status>completed</status>\n</task-notification>",
       '<agent-message from="peer">hi</agent-message>',
-      "[Request interrupted by user]",
-      "[Request interrupted by user for tool use]",
       "   ",
     ]) {
       expect(parseLine(user(text))).toEqual([]);
     }
+  });
+
+  test("turns an interrupt marker into an interrupted turn end", () => {
+    for (const text of ["[Request interrupted by user]", "[Request interrupted by user for tool use]"]) {
+      expect(parseLine(user(text))).toEqual([{ type: "turn_end", interrupted: true }]);
+    }
+  });
+
+  test("turns a turn_duration system entry into a turn end", () => {
+    const line = JSON.stringify({ type: "system", subtype: "turn_duration", durationMs: 98851, isMeta: false });
+    expect(parseLine(line)).toEqual([{ type: "turn_end", interrupted: false, durationMs: 98851 }]);
+    const sidechain = JSON.stringify({ type: "system", subtype: "turn_duration", durationMs: 1, isSidechain: true });
+    expect(parseLine(sidechain)).toEqual([]);
+    expect(parseLine(JSON.stringify({ type: "system", subtype: "stop_hook_summary" }))).toEqual([]);
   });
 
   test("renders slash commands from command-name wrappers", () => {

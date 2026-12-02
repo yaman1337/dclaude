@@ -236,4 +236,16 @@ describe("echo suppression", () => {
     c.advance(1);
     expect(r.consumeEcho("s1", "late")).toBe(false);
   });
+
+  test("forgetThread unbinds a deleted thread from live and persisted sessions", () => {
+    const r = new Registry();
+    r.registerHook({ sessionId: "s1", transcriptPath: "/t", cwd: "/c", claudePid: 10 });
+    r.channelHello("c1", 10);
+    r.setThread("s1", "th1");
+    expect(r.forgetThread("th1")).toEqual(["s1"]);
+    expect(r.getByThread("th1")).toBeUndefined();
+    expect(r.getPersistedThread("s1")).toBeUndefined();
+    expect(r.getBySession("s1")?.threadId).toBeUndefined();
+    expect(r.forgetThread("th1")).toEqual([]);
+  });
 });

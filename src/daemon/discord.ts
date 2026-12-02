@@ -19,10 +19,19 @@ import {
   type ThreadChannel,
 } from "discord.js";
 import type { Config } from "../shared/config.ts";
-import type { ButtonEvent, ButtonSpec, ButtonStyleName, DiscordPort, SendPayload, ThreadMessageEvent } from "./port.ts";
+import {
+  ThreadGoneError,
+  type ButtonEvent,
+  type ButtonSpec,
+  type ButtonStyleName,
+  type DiscordPort,
+  type SendPayload,
+  type ThreadMessageEvent,
+} from "./port.ts";
 import type { Payload } from "./sendQueue.ts";
 
 const DEFAULT_RETRY_AFTER_MS = 1000;
+const UNKNOWN_CHANNEL = 10003;
 
 const STYLES: Record<ButtonStyleName, ButtonStyle> = {
   success: ButtonStyle.Success,
@@ -46,7 +55,10 @@ function retryAfterFromRaw(raw: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value * 1000 : undefined;
 }
 
-function wrapError(error: unknown): unknown {
+function wrapError(error: unknown, threadId?: string): unknown {
+  if (threadId !== undefined && error instanceof DiscordAPIError && error.code === UNKNOWN_CHANNEL) {
+    return new ThreadGoneError(threadId, error);
+  }
   if (error instanceof RateLimitError) return new DiscordRateLimitError(error.retryAfter, error);
   if (error instanceof DiscordAPIError && error.status === 429) {
     return new DiscordRateLimitError(retryAfterFromRaw(error.rawError) ?? DEFAULT_RETRY_AFTER_MS, error);
@@ -55,11 +67,11 @@ function wrapError(error: unknown): unknown {
   return error;
 }
 
-async function wrapped<T>(fn: () => Promise<T>): Promise<T> {
+async function wrapped<T>(fn: () => Promise<T>, threadId?: string): Promise<T> {
   try {
     return await fn();
   } catch (error) {
-    throw wrapError(error);
+    throw wrapError(error, threadId);
   }
 }
 
@@ -87,6 +99,7 @@ export class DiscordJsPort implements DiscordPort {
   private readonly client: Client;
   private readonly messageCallbacks: ((e: ThreadMessageEvent) => void)[] = [];
   private readonly buttonCallbacks: ((e: ButtonEvent) => void)[] = [];
+  private readonly deleteCallbacks: ((threadId: string) => void)[] = [];
   private forum: ForumChannel | null = null;
 
   constructor(private readonly config: Config) {
@@ -98,6 +111,10 @@ export class DiscordJsPort implements DiscordPort {
     });
     this.client.on(Events.MessageCreate, (message) => this.handleMessage(message));
     this.client.on(Events.InteractionCreate, (interaction) => this.handleInteraction(interaction));
+    this.client.on(Events.ThreadDelete, (thread) => {
+      if (thread.parentId !== this.config.forumChannelId) return;
+      for (const cb of this.deleteCallbacks) cb(thread.id);
+    });
   }
 
   async start(): Promise<void> {
@@ -129,6 +146,25 @@ export class DiscordJsPort implements DiscordPort {
     this.buttonCallbacks.push(cb);
   }
 
+  onThreadDelete(cb: (threadId: string) => void): void {
+    this.deleteCallbacks.push(cb);
+  }
+
+  async sendTyping(threadId: string): Promise<void> {
+    const thread = await this.thread(threadId);
+    await wrapped(() => thread.sendTyping(), threadId);
+  }
+
+  async editMessage(threadId: string, messageId: string, content: string): Promise<void> {
+    const thread = await this.thread(threadId);
+    await wrapped(() => thread.messages.edit(messageId, { content, allowedMentions: { parse: [] } }), threadId);
+  }
+
+  async deleteMessage(threadId: string, messageId: string): Promise<void> {
+    const thread = await this.thread(threadId);
+    await wrapped(() => thread.messages.delete(messageId), threadId);
+  }
+
   async createPost(title: string, first: Payload): Promise<{ threadId: string }> {
     const forum = this.forum;
     if (!forum) throw new Error("DiscordJsPort is not started");
@@ -138,7 +174,7 @@ export class DiscordJsPort implements DiscordPort {
 
   async send(threadId: string, payload: SendPayload): Promise<{ messageId: string }> {
     const thread = await this.thread(threadId);
-    const message = await wrapped(() => thread.send(toMessageOptions(payload)));
+    const message = await wrapped(() => thread.send(toMessageOptions(payload)), threadId);
     return { messageId: message.id };
   }
 
@@ -159,7 +195,7 @@ export class DiscordJsPort implements DiscordPort {
   }
 
   private async thread(threadId: string): Promise<ThreadChannel> {
-    const channel = await wrapped(() => this.client.channels.fetch(threadId));
+    const channel = await wrapped(() => this.client.channels.fetch(threadId), threadId);
     if (!channel || !channel.isThread()) throw new Error(`Channel ${threadId} is not a thread`);
     return channel;
   }

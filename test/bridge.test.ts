@@ -5,7 +5,7 @@ import type { Socket } from "bun";
 import type { RegistrySnapshot } from "../src/core/registry.ts";
 import { Bridge, NOT_CONNECTED_NOTICE, type BridgeDeps } from "../src/daemon/bridge.ts";
 import type { ButtonEvent, DiscordPort, SendPayload, ThreadMessageEvent } from "../src/daemon/port.ts";
-import { permCustomId } from "../src/daemon/port.ts";
+import { permCustomId, ThreadGoneError } from "../src/daemon/port.ts";
 import type { Payload } from "../src/daemon/sendQueue.ts";
 import { startSocketServer, type SocketServer } from "../src/daemon/socket.ts";
 import { Tailer } from "../src/daemon/tailer.ts";
@@ -34,6 +34,11 @@ class FakePort implements DiscordPort {
   sends: { threadId: string; payload: SendPayload; messageId: string }[] = [];
   edits: { threadId: string; messageId: string; label: string }[] = [];
   archived: string[] = [];
+  typing: string[] = [];
+  contentEdits: { threadId: string; messageId: string; content: string }[] = [];
+  deleted: string[] = [];
+  gone = new Set<string>();
+  private deleteCb: ((threadId: string) => void) | undefined;
   private messageCb: ((e: ThreadMessageEvent) => void) | undefined;
   private buttonCb: ((e: ButtonEvent) => void) | undefined;
   private n = 0;
@@ -46,6 +51,7 @@ class FakePort implements DiscordPort {
     return { threadId };
   }
   async send(threadId: string, payload: SendPayload): Promise<{ messageId: string }> {
+    if (this.gone.has(threadId)) throw new ThreadGoneError(threadId);
     const messageId = `m${++this.n}`;
     this.sends.push({ threadId, payload, messageId });
     return { messageId };
@@ -58,6 +64,25 @@ class FakePort implements DiscordPort {
   }
   onButton(cb: (e: ButtonEvent) => void): void {
     this.buttonCb = cb;
+  }
+  onThreadDelete(cb: (threadId: string) => void): void {
+    this.deleteCb = cb;
+  }
+  async sendTyping(threadId: string): Promise<void> {
+    this.typing.push(threadId);
+  }
+  async editMessage(threadId: string, messageId: string, content: string): Promise<void> {
+    this.contentEdits.push({ threadId, messageId, content });
+    const sent = this.sends.find((s) => s.messageId === messageId);
+    if (sent) sent.payload = { ...sent.payload, content };
+  }
+  async deleteMessage(threadId: string, messageId: string): Promise<void> {
+    this.deleted.push(messageId);
+    this.sends = this.sends.filter((s) => !(s.threadId === threadId && s.messageId === messageId));
+  }
+  deleteThread(threadId: string): void {
+    this.gone.add(threadId);
+    this.deleteCb?.(threadId);
   }
   async archive(threadId: string): Promise<void> {
     this.archived.push(threadId);
@@ -555,6 +580,62 @@ describe("Bridge", () => {
     expect(occurrences(text, "while disconnected")).toBe(1);
     expect(occurrences(text, "Hello from the channel")).toBe(1);
     expect(port.posts).toHaveLength(1);
+  });
+});
+
+describe("Bridge deleted posts and status line", () => {
+  test("a deleted post is replaced on the session's next output, and replies route to it", async () => {
+    const port = new FakePort();
+    await startBridge(port);
+    const path = transcript("a");
+    const { client, threadId } = await joined(port, "sess-a", 4001, path);
+    await waitFor(() => port.text(threadId).includes("Hello from the channel"));
+
+    port.deleteThread(threadId);
+    await Bun.sleep(60);
+    expect(port.posts).toHaveLength(1);
+    expect(persisted().threads?.["sess-a"]).toBeUndefined();
+
+    appendFileSync(path, assistantLine("after delete"));
+    await waitFor(() => port.posts.length === 2);
+    const next = port.posts[1]!.threadId;
+    expect(port.posts[1]!.first.content).toContain("previous post was deleted");
+    await waitFor(() => port.text(next).includes("after delete"));
+    await waitFor(() => persisted().threads?.["sess-a"] === next);
+
+    port.message(next, "into the new post");
+    await waitFor(() => client.received.length === 1);
+    expect(client.received[0]).toMatchObject({ type: "inbound", content: "into the new post" });
+  });
+
+  test("a message that fails because the post is gone moves to the replacement post", async () => {
+    const port = new FakePort();
+    await startBridge(port);
+    const path = transcript("a");
+    const { threadId } = await joined(port, "sess-a", 4001, path);
+    await waitFor(() => port.text(threadId).includes("Hello from the channel"));
+
+    port.gone.add(threadId);
+    appendFileSync(path, assistantLine("not lost"));
+    await waitFor(() => port.posts.length === 2);
+    await waitFor(() => port.text(port.posts[1]!.threadId).includes("not lost"));
+  });
+
+  test("shows a status line while a turn runs and a footer when it ends", async () => {
+    const port = new FakePort();
+    await startBridge(port, { status: { footerAfterMs: 0, random: () => 0 } });
+    const path = transcript("a");
+    const { threadId } = await joined(port, "sess-a", 4001, path);
+    await waitFor(() => port.text(threadId).includes("Hello from the channel"));
+    expect(port.text(threadId)).not.toContain("✻");
+
+    appendFileSync(path, userLine("do the thing"));
+    await waitFor(() => port.text(threadId).includes("✻ Thinking…"));
+    expect(port.typing).toContain(threadId);
+
+    appendFileSync(path, JSON.stringify({ type: "system", subtype: "turn_duration", durationMs: 65_000 }) + "\n");
+    await waitFor(() => port.text(threadId).includes("✻ Thought for 1m 5s"));
+    expect(port.text(threadId)).not.toContain("✻ Thinking…");
   });
 });
 

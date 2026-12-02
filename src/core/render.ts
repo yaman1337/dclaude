@@ -239,6 +239,8 @@ export class TranscriptRenderer {
         return toPayloads(this.toolCall(event.name, event.input));
       case "tool_result":
         return this.toolResult(event);
+      case "turn_end":
+        return [];
     }
   }
 

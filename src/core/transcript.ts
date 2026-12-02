@@ -2,13 +2,16 @@ export type TranscriptEvent =
   | { type: "user_prompt"; text: string; isChannel: boolean }
   | { type: "assistant_text"; text: string }
   | { type: "tool_call"; id: string; name: string; input: unknown }
-  | { type: "tool_result"; toolUseId: string; text: string; isError: boolean };
+  | { type: "tool_result"; toolUseId: string; text: string; isError: boolean }
+  | { type: "turn_end"; durationMs?: number; interrupted: boolean };
 
 type Obj = Record<string, unknown>;
 
 const CHANNEL_RE = /^\s*<channel\b[^>]*>([\s\S]*?)(?:<\/channel>)?\s*$/;
 const COMMAND_NAME_RE = /<command-name>([\s\S]*?)<\/command-name>/;
 const COMMAND_ARGS_RE = /<command-args>([\s\S]*?)<\/command-args>/;
+
+const INTERRUPT_PREFIX = "[Request interrupted by user";
 
 const SKIPPED_PREFIXES = [
   "<local-command-",
@@ -30,7 +33,12 @@ export function parseLine(line: string): TranscriptEvent[] {
   } catch {
     return [];
   }
-  if (!isObj(entry) || entry.isSidechain === true || !isObj(entry.message)) return [];
+  if (!isObj(entry) || entry.isSidechain === true) return [];
+  if (entry.type === "system" && entry.subtype === "turn_duration") {
+    const ms = entry.durationMs;
+    return [{ type: "turn_end", interrupted: false, ...(typeof ms === "number" && ms >= 0 ? { durationMs: ms } : {}) }];
+  }
+  if (!isObj(entry.message)) return [];
   try {
     if (entry.type === "user") return parseUser(entry, entry.message.content);
     if (entry.type === "assistant") return parseAssistant(entry.message.content);
@@ -67,6 +75,7 @@ function userPrompt(entry: Obj, raw: string): TranscriptEvent[] {
   if (channel) return [{ type: "user_prompt", text: (channel[1] ?? "").trim(), isChannel: true }];
   if (entry.isMeta === true || entry.isCompactSummary === true) return [];
   const text = raw.trim();
+  if (text.startsWith(INTERRUPT_PREFIX)) return [{ type: "turn_end", interrupted: true }];
   if (text === "" || SKIPPED_PREFIXES.some((p) => text.startsWith(p))) return [];
   const command = COMMAND_NAME_RE.exec(text);
   if (command) {

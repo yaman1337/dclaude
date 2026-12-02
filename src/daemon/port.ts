@@ -28,12 +28,30 @@ export interface ButtonEvent {
   ack(text?: string, ephemeral?: boolean): Promise<void>;
 }
 
+/** The thread no longer exists, usually because someone deleted the post. */
+export class ThreadGoneError extends Error {
+  readonly permanent = true;
+  constructor(
+    readonly threadId: string,
+    override readonly cause?: unknown,
+  ) {
+    super(`thread ${threadId} no longer exists`);
+    this.name = "ThreadGoneError";
+  }
+}
+
 export interface DiscordPort {
   createPost(title: string, first: Payload): Promise<{ threadId: string }>;
   send(threadId: string, payload: SendPayload): Promise<{ messageId: string }>;
   editButtonsResolved(threadId: string, messageId: string, label: string): Promise<void>;
   onThreadMessage(cb: (e: ThreadMessageEvent) => void): void;
   onButton(cb: (e: ButtonEvent) => void): void;
+  /** A forum post was deleted. */
+  onThreadDelete(cb: (threadId: string) => void): void;
+  /** Shows "<bot> is typing…" in the thread for about 10 seconds. */
+  sendTyping(threadId: string): Promise<void>;
+  editMessage(threadId: string, messageId: string, content: string): Promise<void>;
+  deleteMessage(threadId: string, messageId: string): Promise<void>;
   archive(threadId: string): Promise<void>;
   start(): Promise<void>;
   stop(): Promise<void>;

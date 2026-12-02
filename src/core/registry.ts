@@ -181,6 +181,24 @@ export class Registry {
     return true;
   }
 
+  /** Unbinds a deleted thread from every session; returns the affected session ids. */
+  forgetThread(threadId: string): string[] {
+    const ids: string[] = [];
+    for (const [sessionId, t] of this.persisted) {
+      if (t !== threadId) continue;
+      this.persisted.delete(sessionId);
+      ids.push(sessionId);
+    }
+    const live = this.sessionByThread.get(threadId);
+    if (live !== undefined) {
+      this.sessionByThread.delete(threadId);
+      const session = this.sessions.get(live);
+      if (session) session.threadId = undefined;
+      if (!ids.includes(live)) ids.push(live);
+    }
+    return ids;
+  }
+
   getPersistedThread(sessionId: string): string | undefined {
     return this.persisted.get(sessionId);
   }

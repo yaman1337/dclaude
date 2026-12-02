@@ -37,6 +37,11 @@ function isTextOnly(payload: Payload): boolean {
   return payload.files === undefined && payload.components === undefined && typeof payload.content === "string";
 }
 
+/** An error that retrying cannot fix, such as sending to a deleted thread. */
+function isPermanent(error: unknown): boolean {
+  return typeof error === "object" && error !== null && (error as { permanent?: unknown }).permanent === true;
+}
+
 function retryAfterMs(error: unknown): number | undefined {
   if (typeof error !== "object" || error === null || !("retryAfter" in error)) return undefined;
   const value = (error as { retryAfter: unknown }).retryAfter;
@@ -84,6 +89,13 @@ export class SendQueue {
         s.pump = null;
       });
     }
+  }
+
+  /** Removes and returns the payloads still waiting for a thread. */
+  drain(threadId: string): Payload[] {
+    const state = this.threads.get(threadId);
+    if (!state) return [];
+    return state.queue.splice(0);
   }
 
   async idle(): Promise<void> {
@@ -142,7 +154,7 @@ export class SendQueue {
         await this.sendFn(threadId, payload);
         return;
       } catch (error) {
-        if (attempt >= this.maxAttempts) {
+        if (attempt >= this.maxAttempts || isPermanent(error)) {
           this.onDrop(threadId, payload, error, attempt);
           return;
         }

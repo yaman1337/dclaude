@@ -1,4 +1,4 @@
-import type { ButtonEvent, DiscordPort, SendPayload, ThreadMessageEvent } from "../../src/daemon/port.ts";
+import { ThreadGoneError, type ButtonEvent, type DiscordPort, type SendPayload, type ThreadMessageEvent } from "../../src/daemon/port.ts";
 import type { Payload } from "../../src/daemon/sendQueue.ts";
 
 export interface Ack {
@@ -16,6 +16,11 @@ export class FakeDiscordPort implements DiscordPort {
   sends: { threadId: string; payload: SendPayload; messageId: string }[] = [];
   edits: { threadId: string; messageId: string; label: string }[] = [];
   archived: string[] = [];
+  typing: string[] = [];
+  contentEdits: { threadId: string; messageId: string; content: string }[] = [];
+  deleted: string[] = [];
+  gone = new Set<string>();
+  private deleteCb: ((threadId: string) => void) | undefined;
   private messageCb: ((e: ThreadMessageEvent) => void) | undefined;
   private buttonCb: ((e: ButtonEvent) => void) | undefined;
   private n = 0;
@@ -31,6 +36,7 @@ export class FakeDiscordPort implements DiscordPort {
     return { threadId };
   }
   async send(threadId: string, payload: SendPayload): Promise<{ messageId: string }> {
+    if (this.gone.has(threadId)) throw new ThreadGoneError(threadId);
     const messageId = `m${++this.n}`;
     this.sends.push({ threadId, payload, messageId });
     return { messageId };
@@ -43,6 +49,25 @@ export class FakeDiscordPort implements DiscordPort {
   }
   onButton(cb: (e: ButtonEvent) => void): void {
     this.buttonCb = cb;
+  }
+  onThreadDelete(cb: (threadId: string) => void): void {
+    this.deleteCb = cb;
+  }
+  async sendTyping(threadId: string): Promise<void> {
+    this.typing.push(threadId);
+  }
+  async editMessage(threadId: string, messageId: string, content: string): Promise<void> {
+    this.contentEdits.push({ threadId, messageId, content });
+    const sent = this.sends.find((s) => s.messageId === messageId);
+    if (sent) sent.payload = { ...sent.payload, content };
+  }
+  async deleteMessage(threadId: string, messageId: string): Promise<void> {
+    this.deleted.push(messageId);
+    this.sends = this.sends.filter((s) => !(s.threadId === threadId && s.messageId === messageId));
+  }
+  deleteThread(threadId: string): void {
+    this.gone.add(threadId);
+    this.deleteCb?.(threadId);
   }
   async archive(threadId: string): Promise<void> {
     this.archived.push(threadId);

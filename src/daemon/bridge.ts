@@ -3,11 +3,12 @@ import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { Registry, type JoinEvent, type RegistryOptions, type RegistrySnapshot } from "../core/registry.ts";
 import { chunkText, neutralizeMentions, threadTitle, TranscriptRenderer } from "../core/render.ts";
-import { parseLine } from "../core/transcript.ts";
+import { parseLine, type TranscriptEvent } from "../core/transcript.ts";
 import { isAllowed, type Config } from "../shared/config.ts";
 import { sanitizeMeta, type Message, type PermissionRequest } from "../shared/protocol.ts";
-import { parsePermCustomId, permCustomId, type ButtonEvent, type DiscordPort, type ThreadMessageEvent } from "./port.ts";
-import { SendQueue, type SendQueueOptions } from "./sendQueue.ts";
+import { parsePermCustomId, permCustomId, ThreadGoneError, type ButtonEvent, type DiscordPort, type ThreadMessageEvent } from "./port.ts";
+import { SendQueue, type Payload, type SendQueueOptions } from "./sendQueue.ts";
+import { StatusLine, type StatusOptions } from "./status.ts";
 import type { SocketHandlers, SocketServer } from "./socket.ts";
 import { Tailer } from "./tailer.ts";
 import { backfillStart } from "./backfill.ts";
@@ -27,15 +28,25 @@ export interface BridgeDeps {
   persistIntervalMs?: number;
   /** User turns of existing history mirrored into a new post; older history is skipped. */
   backfillTurns?: number;
+  status?: StatusOptions;
 }
 
 interface LiveSession {
   sessionId: string;
   claudePid: number;
+  cwd: string;
+  /** Settles once the first post exists and the tailer has caught up. */
   ready: Promise<string | undefined>;
   threadId?: string;
   tailer?: Tailer;
   ending?: { note: string; timer: ReturnType<typeof setTimeout> };
+  status: StatusLine;
+  /** Lines replayed on attach are history; only later lines drive the status line. */
+  caughtUp: boolean;
+  /** Set while a replacement post for a deleted one is being created. */
+  reopening?: Promise<string | undefined>;
+  /** Payloads waiting for a replacement post. */
+  buffer: Payload[];
 }
 
 interface PendingPermission {
@@ -92,6 +103,7 @@ export class Bridge {
   private readonly permIdleTimeoutMs: number;
   private readonly persistIntervalMs: number;
   private readonly backfillTurns: number;
+  private readonly statusOptions: StatusOptions;
   private persistTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly now: () => number;
   private readonly log: (msg: string) => void;
@@ -109,6 +121,7 @@ export class Bridge {
     this.permIdleTimeoutMs = deps.permIdleTimeoutMs ?? 10_000;
     this.persistIntervalMs = deps.persistIntervalMs ?? 1000;
     this.backfillTurns = deps.backfillTurns ?? 3;
+    this.statusOptions = { log: (m) => this.log(m), ...deps.status };
     this.now = deps.now ?? Date.now;
     this.log = deps.log ?? defaultLog;
     this.registry = Registry.fromJSON(this.loadSnapshot(), deps.registry);
@@ -117,17 +130,27 @@ export class Bridge {
       this.log(`pruned ${pruned.length} persisted session(s) whose claude pid is gone`);
       this.persist();
     }
-    this.queue = new SendQueue((threadId, payload) => port.send(threadId, payload), {
-      onDrop: (threadId, _payload, error, attempts) =>
-        this.log(`dropped message for thread ${threadId} after ${attempts} attempts: ${String(error)}`),
-      ...deps.queue,
-    });
+    this.queue = new SendQueue(
+      async (threadId, payload) => {
+        const sent = await port.send(threadId, payload);
+        this.liveByThread(threadId)?.status.contentPosted(threadId);
+        return sent;
+      },
+      {
+        onDrop: (threadId, payload, error, attempts) => {
+          if (error instanceof ThreadGoneError) this.onThreadGone(threadId, [payload]);
+          else this.log(`dropped message for thread ${threadId} after ${attempts} attempts: ${String(error)}`);
+        },
+        ...deps.queue,
+      },
+    );
     this.socketHandlers = {
       onMessage: (connId, msg) => this.onMessage(connId, msg),
       onClose: (connId) => this.onClose(connId),
       onError: (connId, error) => this.log(`socket ${connId}: ${error}`),
     };
     port.onThreadMessage((e) => this.onThreadMessage(e));
+    port.onThreadDelete((threadId) => this.onThreadGone(threadId, []));
     port.onButton((e) => {
       this.onButton(e).catch((err) => this.log(`button handling failed: ${String(err)}`));
     });
@@ -142,6 +165,7 @@ export class Bridge {
     for (const state of this.live.values()) {
       if (state.ending) clearTimeout(state.ending.timer);
       state.tailer?.stop();
+      await state.status.stop();
     }
     this.live.clear();
     if (this.persistTimer !== undefined) this.persist();
@@ -242,8 +266,18 @@ export class Bridge {
     const state: LiveSession = {
       sessionId: session.sessionId,
       claudePid: session.claudePid,
+      cwd: session.cwd,
       ready: Promise.resolve(undefined),
+      caughtUp: false,
+      buffer: [],
+      status: undefined as unknown as StatusLine,
     };
+    state.status = new StatusLine(
+      this.port,
+      () => (state.reopening ? undefined : state.threadId),
+      (_thread, content) => this.emit(state, { content }),
+      this.statusOptions,
+    );
     this.live.set(session.sessionId, state);
     state.ready = this.attach(state, session.cwd, session.transcriptPath, event.restored === true, sibling).catch((err) => {
       this.log(`failed to attach session ${session.sessionId}: ${String(err)}`);
@@ -261,7 +295,8 @@ export class Bridge {
     const { sessionId } = state;
     let threadId = this.registry.getPersistedThread(sessionId);
     const reused = threadId !== undefined;
-    const inherited = threadId === undefined && sibling ? await sibling.ready : undefined;
+    if (threadId === undefined && sibling) await sibling.ready;
+    const inherited = threadId === undefined ? sibling?.threadId : undefined;
     if (inherited !== undefined) {
       threadId = inherited;
       this.queue.enqueue(threadId, { content: `🔁 Switched to session \`${sessionId.slice(0, 8)}\`` });
@@ -288,11 +323,10 @@ export class Bridge {
       }
       if (this.live.get(sessionId) !== state || this.stopped) return threadId;
     }
-    const thread = threadId;
     const tailer = new Tailer(
       transcriptPath,
       (line) => {
-        this.onLine(sessionId, thread, line);
+        this.onLine(state, line);
         this.registry.setOffset(sessionId, tailer.lineEnd);
         this.schedulePersist();
       },
@@ -304,19 +338,98 @@ export class Bridge {
     );
     state.tailer = tailer;
     await tailer.start();
+    state.caughtUp = true;
     return threadId;
   }
 
-  private onLine(sessionId: string, threadId: string, line: string): void {
+  private onLine(state: LiveSession, line: string): void {
+    const { sessionId } = state;
     let renderer = this.renderers.get(sessionId);
     if (!renderer) {
       renderer = new TranscriptRenderer({ home: homedir() });
       this.renderers.set(sessionId, renderer);
     }
     for (const event of parseLine(line)) {
+      if (state.caughtUp) this.trackStatus(state, event);
       if (event.type === "user_prompt" && event.isChannel && this.registry.consumeEcho(sessionId, event.text)) continue;
-      for (const payload of renderer.render(event)) this.queue.enqueue(threadId, payload);
+      for (const payload of renderer.render(event)) this.emit(state, payload);
     }
+  }
+
+  private trackStatus(state: LiveSession, event: TranscriptEvent): void {
+    switch (event.type) {
+      case "turn_end":
+        state.status.idle(event.durationMs, event.interrupted);
+        return;
+      case "tool_call":
+        state.status.busy(event.name.replace(/^mcp__(.+?)__/, "$1 › "));
+        return;
+      default:
+        state.status.busy(undefined);
+    }
+  }
+
+  private liveByThread(threadId: string): LiveSession | undefined {
+    for (const state of this.live.values()) if (state.threadId === threadId) return state;
+    return undefined;
+  }
+
+  /** Posts to the session's thread, or holds the payload until a replacement post exists. */
+  private emit(state: LiveSession, payload: Payload): void {
+    if (state.threadId !== undefined && !state.reopening) {
+      this.queue.enqueue(state.threadId, payload);
+      return;
+    }
+    state.buffer.push(payload);
+    if (!state.reopening && this.live.get(state.sessionId) === state) void this.reopen(state);
+  }
+
+  private reopen(state: LiveSession): Promise<string | undefined> {
+    if (state.reopening) return state.reopening;
+    const name = (basename(state.cwd) || state.cwd).replace(/`/g, "ˋ");
+    state.reopening = this.port
+      .createPost(threadTitle(state.cwd, new Date(this.now())), {
+        content: neutralizeMentions(`🟢 Session continues in \`${name}\` (the previous post was deleted)`),
+      })
+      .then(({ threadId }) => {
+        state.threadId = threadId;
+        this.registry.setThread(state.sessionId, threadId);
+        this.persist();
+        this.log(`session ${state.sessionId}: reopened in thread ${threadId}`);
+        return threadId;
+      })
+      .catch((err) => {
+        this.log(`failed to reopen post for ${state.sessionId}: ${String(err)}`);
+        return undefined;
+      })
+      .then((threadId) => {
+        state.reopening = undefined;
+        const held = state.buffer.splice(0);
+        if (threadId !== undefined) for (const payload of held) this.queue.enqueue(threadId, payload);
+        return threadId;
+      });
+    return state.reopening;
+  }
+
+  /**
+   * A post was deleted in Discord. The local session is untouched; its next
+   * output opens a fresh post, and anything still queued for the old one moves there.
+   */
+  private onThreadGone(threadId: string, dropped: Payload[]): void {
+    const state = this.liveByThread(threadId);
+    const held = [...dropped, ...this.queue.drain(threadId)];
+    for (const [requestId, p] of this.pending) if (p.threadId === threadId) this.pending.delete(requestId);
+    const forgotten = this.registry.forgetThread(threadId);
+    if (forgotten.length > 0) this.persist();
+    if (!state) {
+      if (forgotten.length > 0) this.log(`post ${threadId} was deleted`);
+      return;
+    }
+    this.log(`post ${threadId} for session ${state.sessionId} was deleted; a new one opens on its next output`);
+    state.threadId = undefined;
+    state.status.forget();
+    state.buffer.unshift(...held);
+    if (state.buffer.length > 0) void this.reopen(state);
   }
 
   private end(sessionId: string, note: string): void {
@@ -344,8 +457,10 @@ export class Bridge {
   private async retire(state: LiveSession): Promise<string | undefined> {
     if (this.live.get(state.sessionId) === state) this.live.delete(state.sessionId);
     state.tailer?.stop();
-    const threadId = await state.ready;
+    await state.ready;
     state.tailer?.stop();
+    await state.status.stop();
+    const threadId = state.reopening ? await state.reopening : state.threadId;
     this.renderers.delete(state.sessionId);
     for (const [requestId, p] of this.pending) {
       if (p.sessionId !== state.sessionId) continue;
@@ -366,7 +481,11 @@ export class Bridge {
       this.log(`message from ${connId} with no joined session; dropped`);
       return undefined;
     }
-    const threadId = await this.live.get(session.sessionId)?.ready;
+    const state = this.live.get(session.sessionId);
+    if (!state) return undefined;
+    await state.ready;
+    if (state.reopening) await state.reopening;
+    const threadId = state.threadId ?? (await this.reopen(state));
     return threadId === undefined ? undefined : { sessionId: session.sessionId, threadId };
   }
 
@@ -391,6 +510,7 @@ export class Bridge {
     });
     const pending: PendingPermission = { ...target, messageId };
     const state = this.live.get(target.sessionId);
+    state?.status.setDetail("waiting for your approval");
     if (!state || state.ending || this.registry.getBySession(target.sessionId) === undefined) {
       await this.resolveButtons(pending, "⌛ Expired");
       return;
@@ -434,6 +554,7 @@ export class Bridge {
       return;
     }
     await e.ack();
+    this.live.get(p.sessionId)?.status.setDetail(undefined);
     const who = neutralizeMentions(e.userName);
     await this.resolveButtons(p, parsed.behavior === "allow" ? `✅ Allowed by ${who}` : `❌ Denied by ${who}`);
   }
@@ -452,7 +573,10 @@ export class Bridge {
         content: e.text,
         meta: sanitizeMeta({ user_id: e.userId, user_name: e.userName, thread_id: e.threadId }),
       });
-      if (delivered) return;
+      if (delivered) {
+        this.live.get(session.sessionId)?.status.busy(undefined);
+        return;
+      }
     }
     const last = this.noticeAt.get(e.threadId);
     const now = this.now();

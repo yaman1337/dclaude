@@ -44,6 +44,15 @@ describe("SendQueue", () => {
     expect(h.sent.map((s) => s.payload)).toEqual([{ content: "a\nb\nc" }]);
   });
 
+  test("separates spaced payloads with a blank line when coalescing", async () => {
+    const h = harness();
+    h.queue.enqueue("t1", { content: "a" });
+    h.queue.enqueue("t1", { content: "b", spaced: true });
+    h.queue.enqueue("t1", { content: "c" });
+    await h.queue.idle();
+    expect(h.sent.map((s) => s.payload.content)).toEqual(["a\n\nb\nc"]);
+  });
+
   test("never exceeds 2000 chars when coalescing", async () => {
     const h = harness();
     h.queue.enqueue("t1", { content: "x".repeat(1500) });

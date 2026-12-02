@@ -9,6 +9,8 @@ export interface Payload {
   content?: string;
   files?: PayloadFile[];
   components?: unknown;
+  /** Separated from the text before it by a blank line when merged. */
+  spaced?: boolean;
 }
 
 export type SendFn = (threadId: string, payload: Payload) => Promise<unknown>;
@@ -115,7 +117,7 @@ export class SendQueue {
     for (;;) {
       const next = queue[0];
       if (!next || !isTextOnly(next)) break;
-      const joined = `${content}\n${next.content ?? ""}`;
+      const joined = `${content}${next.spaced ? "\n\n" : "\n"}${next.content ?? ""}`;
       if (joined.length > MAX_CONTENT_LENGTH) break;
       content = joined;
       queue.shift();

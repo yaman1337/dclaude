@@ -1,7 +1,8 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { Registry, type JoinEvent, type RegistryOptions, type RegistrySnapshot } from "../core/registry.ts";
-import { chunkText, neutralizeMentions, renderEvent, threadTitle } from "../core/render.ts";
+import { chunkText, neutralizeMentions, threadTitle, TranscriptRenderer } from "../core/render.ts";
 import { parseLine } from "../core/transcript.ts";
 import { isAllowed, type Config } from "../shared/config.ts";
 import { sanitizeMeta, type Message, type PermissionRequest } from "../shared/protocol.ts";
@@ -82,6 +83,7 @@ export class Bridge {
   private socket: Pick<SocketServer, "send"> | undefined;
   private readonly live = new Map<string, LiveSession>();
   private readonly pending = new Map<string, PendingPermission>();
+  private readonly renderers = new Map<string, TranscriptRenderer>();
   private readonly noticeAt = new Map<string, number>();
   private readonly statePath: string;
   private readonly pollIntervalMs: number;
@@ -306,9 +308,14 @@ export class Bridge {
   }
 
   private onLine(sessionId: string, threadId: string, line: string): void {
+    let renderer = this.renderers.get(sessionId);
+    if (!renderer) {
+      renderer = new TranscriptRenderer({ home: homedir() });
+      this.renderers.set(sessionId, renderer);
+    }
     for (const event of parseLine(line)) {
       if (event.type === "user_prompt" && event.isChannel && this.registry.consumeEcho(sessionId, event.text)) continue;
-      for (const payload of renderEvent(event)) this.queue.enqueue(threadId, payload);
+      for (const payload of renderer.render(event)) this.queue.enqueue(threadId, payload);
     }
   }
 
@@ -339,6 +346,7 @@ export class Bridge {
     state.tailer?.stop();
     const threadId = await state.ready;
     state.tailer?.stop();
+    this.renderers.delete(state.sessionId);
     for (const [requestId, p] of this.pending) {
       if (p.sessionId !== state.sessionId) continue;
       this.pending.delete(requestId);

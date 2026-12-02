@@ -4,6 +4,8 @@ import type { TranscriptEvent } from "./transcript.ts";
 
 export interface RenderOptions {
   toolResultLimit?: number;
+  /** Home directory, shown as ~ in tool paths. */
+  home?: string;
 }
 
 const DEFAULT_TOOL_RESULT_LIMIT = 1500;
@@ -80,68 +82,218 @@ function field(input: unknown, key: string): string | undefined {
   return typeof value === "string" && value !== "" ? value : undefined;
 }
 
-const SUMMARY_FIELDS: Record<string, string> = {
-  Read: "file_path",
-  Edit: "file_path",
-  MultiEdit: "file_path",
-  Write: "file_path",
-  NotebookEdit: "notebook_path",
-  Grep: "pattern",
-  Glob: "pattern",
-  WebFetch: "url",
-  WebSearch: "query",
-  Task: "description",
-  Agent: "description",
+const TABLE_ROW_RE = /^\s*\|.*\|\s*$/;
+const TABLE_RULE_RE = /^\s*\|?(\s*:?-{2,}:?\s*\|)+\s*:?-{0,}:?\s*\|?\s*$/;
+
+function tableCells(row: string): string[] {
+  return row
+    .trim()
+    .replace(/^\|/, "")
+    .replace(/\|$/, "")
+    .split("|")
+    .map((c) => c.trim().replace(/\*\*|`/g, ""));
+}
+
+const TABLE_CODE_WIDTH = 60;
+
+function layoutTable(rows: string[]): string {
+  const cells = rows.filter((r) => !TABLE_RULE_RE.test(r)).map(tableCells);
+  const widths: number[] = [];
+  for (const row of cells) row.forEach((c, i) => (widths[i] = Math.max(widths[i] ?? 0, c.length)));
+  const total = widths.reduce((a, w) => a + w + 2, 0);
+  if (total > TABLE_CODE_WIDTH) {
+    const [header, ...body] = cells;
+    const names = header ?? [];
+    return body
+      .map((row) => {
+        const [first, ...rest] = row;
+        const details = rest.map((c, i) => (names[i + 1] ? `${names[i + 1]}: ${c}` : c)).filter((d) => !d.endsWith(": "));
+        return `• **${first ?? ""}**${details.length ? ` — ${details.join(" · ")}` : ""}`;
+      })
+      .join("\n");
+  }
+  const lines = cells.map((row) => row.map((c, i) => c.padEnd(widths[i] ?? 0)).join("  ").trimEnd());
+  if (lines.length > 1) lines.splice(1, 0, widths.map((w) => "─".repeat(w)).join("  "));
+  return codeBlock(lines.join("\n"));
+}
+
+/** Discord has no Markdown tables; show them as aligned text in a code block. */
+export function formatTables(text: string): string {
+  const out: string[] = [];
+  const lines = text.split("\n");
+  let inFence = false;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (/^\s*```/.test(line)) inFence = !inFence;
+    const next = lines[i + 1];
+    if (!inFence && TABLE_ROW_RE.test(line) && next !== undefined && TABLE_RULE_RE.test(next)) {
+      const rows = [line];
+      while (i + 1 < lines.length && TABLE_ROW_RE.test(lines[i + 1]!)) rows.push(lines[++i]!);
+      out.push(layoutTable(rows));
+      continue;
+    }
+    out.push(line);
+  }
+  return out.join("\n");
+}
+
+/** Tools whose calls and results are bookkeeping, not conversation. */
+const HIDDEN_TOOL_RE = /^(?:ToolSearch|mcp__discord-bridge__.+)$/;
+
+const TOOL_STYLE: Record<string, { icon: string; key?: string }> = {
+  Read: { icon: "📄", key: "file_path" },
+  Edit: { icon: "✏️", key: "file_path" },
+  MultiEdit: { icon: "✏️", key: "file_path" },
+  Write: { icon: "📝", key: "file_path" },
+  NotebookEdit: { icon: "📓", key: "notebook_path" },
+  Grep: { icon: "🔎", key: "pattern" },
+  Glob: { icon: "🔎", key: "pattern" },
+  WebFetch: { icon: "🌐", key: "url" },
+  WebSearch: { icon: "🌐", key: "query" },
+  Task: { icon: "🤖", key: "description" },
+  Agent: { icon: "🤖", key: "description" },
+  Skill: { icon: "🧩", key: "skill" },
+  Bash: { icon: "💻" },
+  TodoWrite: { icon: "📋" },
 };
 
-function toolSummary(name: string, input: unknown): string {
-  if (name === "Bash") {
-    const command = field(input, "command");
-    if (command) return `\n${codeBlock(truncate(command, BASH_COMMAND_LIMIT), "sh")}`;
+/** Successful results of these tools add nothing the call line didn't say. */
+const QUIET_RESULTS = new Set(["Edit", "MultiEdit", "Write", "NotebookEdit", "TodoWrite", "Skill"]);
+/** Successful results of these are summarised as a line count. */
+const COUNTED_RESULTS: Record<string, string> = { Read: "lines", Grep: "lines", Glob: "files" };
+
+const TODO_MARK: Record<string, string> = { completed: "☑", in_progress: "◐", pending: "☐" };
+
+function subtext(text: string): string {
+  return `-# ${text.replace(/\n/g, " ")}`;
+}
+
+function scalar(value: unknown): string | undefined {
+  if (typeof value === "string") return value;
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  return undefined;
+}
+
+function compactArgs(input: unknown): string {
+  if (typeof input !== "object" || input === null) return "";
+  const parts: string[] = [];
+  for (const [k, v] of Object.entries(input as Record<string, unknown>)) {
+    const value = scalar(v) ?? (v === null || v === undefined ? undefined : JSON.stringify(v));
+    if (value === undefined || value === "") continue;
+    parts.push(`${k}: ${value}`);
   }
-  const key = SUMMARY_FIELDS[name];
-  const value = key ? field(input, key) : undefined;
-  if (value) return ` ${inlineCode(truncate(value, INLINE_LIMIT))}`;
-  let json: string | undefined;
-  try {
-    json = JSON.stringify(input);
-  } catch {
-    json = undefined;
-  }
-  if (!json || json === "{}" || json === "null") return "";
-  return ` ${inlineCode(truncate(json, INLINE_LIMIT))}`;
+  return parts.join(", ");
+}
+
+function prettyName(name: string): string {
+  const m = /^mcp__(.+?)__(.+)$/.exec(name);
+  return m ? `${m[1]} › ${m[2]}` : name;
+}
+
+function todos(input: unknown): string[] {
+  const list = typeof input === "object" && input !== null ? (input as Record<string, unknown>).todos : undefined;
+  if (!Array.isArray(list)) return [];
+  return list.flatMap((t) => {
+    const content = field(t, "content");
+    if (!content) return [];
+    return [`${TODO_MARK[field(t, "status") ?? ""] ?? "☐"} ${content}`];
+  });
 }
 
 function shortId(id: string): string {
   return id.replace(/[^A-Za-z0-9]/g, "").slice(-8) || "output";
 }
 
-function toPayloads(text: string): Payload[] {
-  return chunkText(neutralizeMentions(text)).map((content) => ({ content }));
+function toPayloads(text: string, spaced = false): Payload[] {
+  return chunkText(neutralizeMentions(text)).map((content, i) => (spaced && i === 0 ? { content, spaced } : { content }));
 }
 
-function renderToolResult(event: Extract<TranscriptEvent, { type: "tool_result" }>, limit: number): Payload[] {
-  const header = event.isError ? "↳ ❌ result" : "↳ result";
-  if (event.text.trim() === "") return toPayloads(event.isError ? "↳ ❌ (no output)" : "↳ (no output)");
-  if (event.text.length <= limit) return toPayloads(`${header}\n${codeBlock(event.text)}`);
-  const preview = event.text.slice(0, sliceSafe(event.text, limit));
-  const payloads = toPayloads(`${header}\n${codeBlock(preview)}\n… truncated, full output attached`);
-  const last = payloads[payloads.length - 1];
-  if (last) last.files = [{ name: `tool-result-${shortId(event.toolUseId)}.txt`, data: event.text }];
-  return payloads;
+function lineCount(text: string): number {
+  const trimmed = text.replace(/\n+$/, "");
+  return trimmed === "" ? 0 : trimmed.split("\n").length;
 }
 
-export function renderEvent(event: TranscriptEvent, opts: RenderOptions = {}): Payload[] {
-  switch (event.type) {
-    case "user_prompt":
-      return toPayloads(`${event.isChannel ? "**💬 You (Discord)**" : "**🧑 You**"}\n${event.text}`);
-    case "assistant_text":
-      return toPayloads(`**🤖 Claude**\n${event.text}`);
-    case "tool_call":
-      return toPayloads(`🔧 ${inlineCode(event.name)}${toolSummary(event.name, event.input)}`);
-    case "tool_result":
-      return renderToolResult(event, opts.toolResultLimit ?? DEFAULT_TOOL_RESULT_LIMIT);
+/**
+ * Renders one session's transcript events. It is stateful because a tool
+ * result only carries its call's id, and how it is shown depends on the tool.
+ */
+export class TranscriptRenderer {
+  private readonly tools = new Map<string, string>();
+  private readonly limit: number;
+  private readonly home: string | undefined;
+
+  constructor(opts: RenderOptions = {}) {
+    this.limit = opts.toolResultLimit ?? DEFAULT_TOOL_RESULT_LIMIT;
+    this.home = opts.home;
   }
+
+  render(event: TranscriptEvent): Payload[] {
+    switch (event.type) {
+      case "user_prompt":
+        return toPayloads(`${event.isChannel ? "**💬 You (Discord)**" : "**🧑 You**"}\n${event.text}`, true);
+      case "assistant_text":
+        return toPayloads(`**🤖 Claude**\n${formatTables(event.text)}`, true);
+      case "tool_call":
+        this.tools.set(event.id, event.name);
+        if (HIDDEN_TOOL_RE.test(event.name)) return [];
+        return toPayloads(this.toolCall(event.name, event.input));
+      case "tool_result":
+        return this.toolResult(event);
+    }
+  }
+
+  private path(text: string): string {
+    return this.home && text.startsWith(`${this.home}/`) ? `~${text.slice(this.home.length)}` : text;
+  }
+
+  private toolCall(name: string, input: unknown): string {
+    const style = TOOL_STYLE[name];
+    const head = `${style?.icon ?? (name.startsWith("mcp__") ? "🔌" : "🔧")} **${prettyName(name)}**`;
+    if (name === "Bash") {
+      const description = field(input, "description");
+      const command = field(input, "command") ?? "";
+      const line = subtext(description ? `${head} · ${truncate(description, INLINE_LIMIT)}` : head);
+      return command ? `${line}\n${codeBlock(truncate(command, BASH_COMMAND_LIMIT), "sh")}` : line;
+    }
+    if (name === "TodoWrite") {
+      const items = todos(input);
+      return [subtext(`${head}`), ...items.map((t) => subtext(truncate(t, INLINE_LIMIT)))].join("\n");
+    }
+    const value = style?.key ? field(input, style.key) : undefined;
+    const detail = value ?? compactArgs(input);
+    if (!detail) return subtext(head);
+    return subtext(`${head} ${inlineCode(truncate(this.path(detail), INLINE_LIMIT))}`);
+  }
+
+  private toolResult(event: Extract<TranscriptEvent, { type: "tool_result" }>): Payload[] {
+    const name = this.tools.get(event.toolUseId);
+    this.tools.delete(event.toolUseId);
+    if (name !== undefined && HIDDEN_TOOL_RE.test(name) && !event.isError) return [];
+    const text = event.text;
+    if (event.isError) {
+      if (text.trim() === "") return toPayloads(subtext("↳ ❌ failed"));
+      return this.block(subtext("↳ ❌ error"), text, event.toolUseId);
+    }
+    if (text.trim() === "") return [];
+    if (name !== undefined && QUIET_RESULTS.has(name)) return [];
+    const unit = name !== undefined ? COUNTED_RESULTS[name] : undefined;
+    if (unit) return toPayloads(subtext(`↳ ${lineCount(text)} ${unit}`));
+    return this.block(subtext("↳ output"), text, event.toolUseId);
+  }
+
+  private block(header: string, text: string, id: string): Payload[] {
+    if (text.length <= this.limit) return toPayloads(`${header}\n${codeBlock(text)}`);
+    const preview = text.slice(0, sliceSafe(text, this.limit));
+    const payloads = toPayloads(`${header}\n${codeBlock(preview)}\n${subtext("… truncated, full output attached")}`);
+    const last = payloads[payloads.length - 1];
+    if (last) last.files = [{ name: `tool-result-${shortId(id)}.txt`, data: text }];
+    return payloads;
+  }
+}
+
+/** Stateless rendering of a single event; tool results render without knowing their tool. */
+export function renderEvent(event: TranscriptEvent, opts: RenderOptions = {}): Payload[] {
+  return new TranscriptRenderer(opts).render(event);
 }
 
 export function threadTitle(cwd: string, date: Date = new Date()): string {

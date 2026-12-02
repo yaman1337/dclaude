@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { chunkText, neutralizeMentions, renderEvent, threadTitle } from "../src/core/render.ts";
+import { chunkText, formatTables, neutralizeMentions, renderEvent, threadTitle, TranscriptRenderer } from "../src/core/render.ts";
 import type { TranscriptEvent } from "../src/core/transcript.ts";
 
 function contents(event: TranscriptEvent, opts?: Parameters<typeof renderEvent>[1]): string[] {
@@ -103,9 +103,11 @@ describe("renderEvent", () => {
     }
   });
 
-  test("summarises Bash calls as a code block", () => {
-    const [out] = contents({ type: "tool_call", id: "t", name: "Bash", input: { command: "ls -la" } });
-    expect(out).toBe("🔧 `Bash`\n```sh\nls -la\n```");
+  test("summarises Bash calls as a dim header line and a code block", () => {
+    const [out] = contents({ type: "tool_call", id: "t", name: "Bash", input: { command: "ls -la", description: "List files" } });
+    expect(out).toBe("-# 💻 **Bash** · List files\n```sh\nls -la\n```");
+    const [bare] = contents({ type: "tool_call", id: "t", name: "Bash", input: { command: "ls" } });
+    expect(bare).toBe("-# 💻 **Bash**\n```sh\nls\n```");
   });
 
   test("truncates long Bash commands", () => {
@@ -116,43 +118,79 @@ describe("renderEvent", () => {
 
   test("summarises common tools by their key field", () => {
     const cases: [string, Record<string, unknown>, string][] = [
-      ["Read", { file_path: "/a/b.ts" }, "/a/b.ts"],
-      ["Edit", { file_path: "/a/c.ts", old_string: "x" }, "/a/c.ts"],
-      ["Write", { file_path: "/a/d.ts", content: "y" }, "/a/d.ts"],
-      ["Grep", { pattern: "foo.*bar", path: "src" }, "foo.*bar"],
-      ["Glob", { pattern: "**/*.ts" }, "**/*.ts"],
-      ["WebFetch", { url: "https://example.com", prompt: "p" }, "https://example.com"],
-      ["Task", { description: "find bugs", prompt: "long" }, "find bugs"],
-      ["Agent", { description: "review", prompt: "long" }, "review"],
+      ["Read", { file_path: "/a/b.ts" }, "📄 **Read** `/a/b.ts`"],
+      ["Edit", { file_path: "/a/c.ts", old_string: "x" }, "✏️ **Edit** `/a/c.ts`"],
+      ["Write", { file_path: "/a/d.ts", content: "y" }, "📝 **Write** `/a/d.ts`"],
+      ["Grep", { pattern: "foo.*bar", path: "src" }, "🔎 **Grep** `foo.*bar`"],
+      ["Glob", { pattern: "**/*.ts" }, "🔎 **Glob** `**/*.ts`"],
+      ["WebFetch", { url: "https://example.com", prompt: "p" }, "🌐 **WebFetch** `https://example.com`"],
+      ["Task", { description: "find bugs", prompt: "long" }, "🤖 **Task** `find bugs`"],
+      ["Agent", { description: "review", prompt: "long" }, "🤖 **Agent** `review`"],
     ];
-    for (const [name, input, summary] of cases) {
-      expect(contents({ type: "tool_call", id: "t", name, input })).toEqual([`🔧 \`${name}\` \`${summary}\``]);
+    for (const [name, input, line] of cases) {
+      expect(contents({ type: "tool_call", id: "t", name, input })).toEqual([`-# ${line}`]);
     }
   });
 
-  test("falls back to truncated compact JSON for other tools", () => {
-    const [small] = contents({ type: "tool_call", id: "t", name: "Other", input: { a: 1 } });
-    expect(small).toBe('🔧 `Other` `{"a":1}`');
-    const [big] = contents({ type: "tool_call", id: "t", name: "Other", input: { a: "z".repeat(1000) } });
-    expect(big?.length).toBeLessThan(330);
-    expect(big?.endsWith("…`")).toBe(true);
-    expect(contents({ type: "tool_call", id: "t", name: "Other", input: {} })).toEqual(["🔧 `Other`"]);
+  test("shows paths under home as ~", () => {
+    const r = new TranscriptRenderer({ home: "/Users/me" });
+    const [p] = r.render({ type: "tool_call", id: "t", name: "Read", input: { file_path: "/Users/me/x/y.ts" } });
+    expect(p?.content).toBe("-# 📄 **Read** `~/x/y.ts`");
   });
 
-  test("renders tool results in a code block with an error marker", () => {
+  test("falls back to compact key: value args, with MCP names prettified", () => {
+    const [small] = contents({ type: "tool_call", id: "t", name: "Other", input: { a: 1, b: "two" } });
+    expect(small).toBe("-# 🔧 **Other** `a: 1, b: two`");
+    const [mcp] = contents({ type: "tool_call", id: "t", name: "mcp__github__get_issue", input: { n: 3 } });
+    expect(mcp).toBe("-# 🔌 **github › get_issue** `n: 3`");
+    const [big] = contents({ type: "tool_call", id: "t", name: "Other", input: { a: "z".repeat(1000) } });
+    expect(big?.length).toBeLessThan(340);
+    expect(big?.endsWith("…`")).toBe(true);
+    expect(contents({ type: "tool_call", id: "t", name: "Other", input: {} })).toEqual(["-# 🔧 **Other**"]);
+  });
+
+  test("renders TodoWrite as a checklist", () => {
+    const [out] = contents({
+      type: "tool_call",
+      id: "t",
+      name: "TodoWrite",
+      input: { todos: [{ content: "a", status: "completed" }, { content: "b", status: "in_progress" }, { content: "c", status: "pending" }] },
+    });
+    expect(out).toBe("-# 📋 **TodoWrite**\n-# ☑ a\n-# ◐ b\n-# ☐ c");
+  });
+
+  test("hides the bridge's own tools and their results", () => {
+    const r = new TranscriptRenderer();
+    expect(r.render({ type: "tool_call", id: "r1", name: "mcp__discord-bridge__reply", input: { text: "hi" } })).toEqual([]);
+    expect(r.render({ type: "tool_result", toolUseId: "r1", text: "Sent to Discord.", isError: false })).toEqual([]);
+    expect(r.render({ type: "tool_call", id: "s1", name: "ToolSearch", input: { query: "x" } })).toEqual([]);
+    expect(r.render({ type: "tool_result", toolUseId: "s1", text: "", isError: false })).toEqual([]);
+  });
+
+  test("summarises or drops routine results by tool", () => {
+    const r = new TranscriptRenderer();
+    r.render({ type: "tool_call", id: "a", name: "Read", input: { file_path: "/x" } });
+    expect(r.render({ type: "tool_result", toolUseId: "a", text: "1\n2\n3\n", isError: false })).toEqual([{ content: "-# ↳ 3 lines" }]);
+    r.render({ type: "tool_call", id: "b", name: "Edit", input: { file_path: "/x" } });
+    expect(r.render({ type: "tool_result", toolUseId: "b", text: "updated", isError: false })).toEqual([]);
+    r.render({ type: "tool_call", id: "c", name: "Edit", input: { file_path: "/x" } });
+    expect(r.render({ type: "tool_result", toolUseId: "c", text: "no match", isError: true })[0]?.content).toBe(
+      "-# ↳ ❌ error\n```\nno match\n```",
+    );
+  });
+
+  test("renders other tool results in a code block with an error marker", () => {
     expect(contents({ type: "tool_result", toolUseId: "t", text: "ok", isError: false })).toEqual([
-      "↳ result\n```\nok\n```",
+      "-# ↳ output\n```\nok\n```",
     ]);
     expect(contents({ type: "tool_result", toolUseId: "t", text: "boom", isError: true })).toEqual([
-      "↳ ❌ result\n```\nboom\n```",
+      "-# ↳ ❌ error\n```\nboom\n```",
     ]);
   });
 
-  test("renders empty tool results compactly", () => {
-    expect(renderEvent({ type: "tool_result", toolUseId: "t", text: "  \n", isError: false })).toEqual([
-      { content: "↳ (no output)" },
-    ]);
-    expect(contents({ type: "tool_result", toolUseId: "t", text: "", isError: true })).toEqual(["↳ ❌ (no output)"]);
+  test("drops empty successful results and marks empty failures", () => {
+    expect(renderEvent({ type: "tool_result", toolUseId: "t", text: "  \n", isError: false })).toEqual([]);
+    expect(contents({ type: "tool_result", toolUseId: "t", text: "", isError: true })).toEqual(["-# ↳ ❌ failed"]);
   });
 
   test("truncates long tool results and attaches the full output", () => {
@@ -211,5 +249,25 @@ describe("threadTitle", () => {
 
   test("handles the filesystem root", () => {
     expect(threadTitle("/", new Date(2026, 0, 2, 0, 0))).toBe("/ · 00:00");
+  });
+});
+
+describe("formatTables", () => {
+  test("turns a markdown table into an aligned code block", () => {
+    const md = "Intro\n| Step | State |\n|---|:---:|\n| **Foundation** | Merged |\n| API | `wip` |\nOutro";
+    expect(formatTables(md)).toBe(
+      "Intro\n```\nStep        State\n──────────  ──────\nFoundation  Merged\nAPI         wip\n```\nOutro",
+    );
+  });
+
+  test("renders wide tables as a bullet list", () => {
+    const long = "x".repeat(70);
+    const md = `| Step | What | State |\n|---|---|---|\n| Foundation | ${long} | Merged |`;
+    expect(formatTables(md)).toBe(`• **Foundation** — What: ${long} · State: Merged`);
+  });
+
+  test("leaves pipes inside code fences and lone pipe lines alone", () => {
+    const md = "```\n| a | b |\n|---|---|\n```\n| not a table |";
+    expect(formatTables(md)).toBe(md);
   });
 });

@@ -236,7 +236,7 @@ Only one daemon can run per state directory. Stop the launchd job before you run
    - Claude's text appears as **🤖 Claude**
    - tool calls appear with 🔧
    - tool results appear as `↳ result`. Results longer than 1500 characters are cut short, and the full output is attached as `tool-result-<id>.txt`.
-5. Reply in the post to send Claude a prompt. Claude gets it as a channel message and usually answers with its `reply` tool, which shows up as **🤖 Claude → you**.
+5. Reply in the post to send Claude a prompt. Claude gets it as a channel message and answers in its normal response, which is mirrored like everything else.
 6. When Claude asks for permission to use a tool, the post gets a `🔐 Permission needed: <tool>` message with **Allow** / **Deny** buttons. The terminal prompt is still there too, and whichever answer arrives first is the one that counts. Once a button is used, the message is labelled `✅ Allowed by <name>` or `❌ Denied by <name>`. If the session ends first, it's labelled `⌛ Expired`. If you answer in the terminal, the buttons are not removed. A later click still adds the `✅`/`❌` label and sends a verdict, but Claude Code has already applied your terminal answer and should ignore it.
 7. When the session ends, the post gets `🔴 Session ended`. If the session's channel connection drops without a clean end, it gets `🔌 Session disconnected` instead.
 

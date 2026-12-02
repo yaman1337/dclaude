@@ -270,7 +270,7 @@ export class TranscriptRenderer {
   private toolResult(event: Extract<TranscriptEvent, { type: "tool_result" }>): Payload[] {
     const name = this.tools.get(event.toolUseId);
     this.tools.delete(event.toolUseId);
-    if (name !== undefined && HIDDEN_TOOL_RE.test(name) && !event.isError) return [];
+    if (name !== undefined && HIDDEN_TOOL_RE.test(name)) return [];
     const text = event.text;
     if (event.isError) {
       if (text.trim() === "") return toPayloads(subtext("↳ ❌ failed"));

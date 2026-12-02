@@ -165,6 +165,8 @@ describe("renderEvent", () => {
     expect(r.render({ type: "tool_result", toolUseId: "r1", text: "Sent to Discord.", isError: false })).toEqual([]);
     expect(r.render({ type: "tool_call", id: "s1", name: "ToolSearch", input: { query: "x" } })).toEqual([]);
     expect(r.render({ type: "tool_result", toolUseId: "s1", text: "", isError: false })).toEqual([]);
+    r.render({ type: "tool_call", id: "r2", name: "mcp__discord-bridge__reply", input: { text: "hi" } });
+    expect(r.render({ type: "tool_result", toolUseId: "r2", text: "No such tool", isError: true })).toEqual([]);
   });
 
   test("summarises or drops routine results by tool", () => {

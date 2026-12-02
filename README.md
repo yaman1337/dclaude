@@ -1,376 +1,336 @@
 # claude-discord-bridge
 
-A Remote-Control-like Discord mirror for Claude Code. Every Claude Code session you start with `cc` gets its own post in a Discord forum channel. The post shows a live transcript of the session: your prompts, Claude's text, tool calls and tool results. You can reply in the post to send Claude a new prompt, and when Claude needs permission for a tool you can answer with **Allow** / **Deny** buttons. You don't have to be at the terminal for any of this.
+Drive your Claude Code sessions from Discord, like Remote Control.
 
-Three pieces work together:
+Every Claude Code session you start with the launcher gets its own post in a Discord forum channel. The post mirrors the session as it happens, and you can take over from your phone:
 
-- **Daemon** (`src/daemon/`): one long-running process. It holds the only Discord gateway connection, tails each session's transcript and posts it to the forum.
-- **Channel MCP server** (`src/channel/`): Claude Code starts one per session as a channel. It forwards Discord messages and permission verdicts into the session. It has no tools: Claude answers in its normal response, which is mirrored from the transcript.
-- **Hooks** (`src/hooks/register.ts`): `SessionStart` / `SessionEnd` hooks that tell the daemon a session started (session id, transcript path, cwd) or ended.
-- **Question hook** (`src/hooks/ask.ts`): a `PreToolUse` hook on `AskUserQuestion` that lets you answer Claude's multiple-choice questions from Discord.
+- **Live mirror.** Your prompts, Claude's replies, tool calls (`📄 Read`, `💻 Bash`, `✏️ Edit` …) and short results, with long output attached as a file.
+- **Reply to steer.** Write in the post and the message goes to Claude as your next prompt. Claude answers in the session as usual, and the answer shows up in the post.
+- **Permission prompts.** When Claude needs permission for a tool, the post gets **Allow** / **Deny** buttons.
+- **Questions.** Claude's multiple-choice questions (`AskUserQuestion`) become buttons or a menu.
+- **Progress.** A `✻ Pondering… (1m 12s · Bash)` line plus the typing indicator while Claude works, and a line for each tool a subagent calls.
+- **Slash commands.** `/usage` (plan limits), `/status`, `/sessions` and `/skill` (run one of the session's skills).
+
+The terminal keeps working as normal; Discord is a second window onto the same session.
+
+> [!WARNING]
+> Everything the session shows goes to Discord: code, file contents, command output and any secrets in them. Anyone you allowlist can run commands on your computer through Claude. Use a private server. See [Security](#security).
+
+## Contents
+
+- [Requirements](#requirements)
+- [Set it up with Claude Code](#set-it-up-with-claude-code)
+- [Setup, step by step](#setup-step-by-step)
+- [Using it](#using-it)
+- [Updating and uninstalling](#updating-and-uninstalling)
+- [Security](#security)
+- [Limitations](#limitations)
+- [Troubleshooting](#troubleshooting)
+- [How it works](#how-it-works)
+- [Development](#development)
 
 ## Requirements
 
-- **Claude Code with channels support.** Channels are a research preview:
-  - A custom channel like this one only loads with `--dangerously-load-development-channels server:discord-bridge`. The `bin/cc` launcher passes this flag for you.
-  - Claude Code shows a consent dialog for the development channel **on every launch**. Accept it, or the session runs without the bridge.
-  - Channels don't work in non-interactive mode (`claude -p`).
-  - You must sign in with a claude.ai account. Channels aren't available when Claude Code runs through Amazon Bedrock or Google Vertex AI.
-- **[Bun](https://bun.sh)** 1.2 or newer. The daemon, the hooks and the channel server all run on Bun.
-- A Discord server you control, where you can add a bot.
-- The launchd setup below only works on macOS. On other systems you can still run the daemon by hand.
+- **macOS** for the one-command install. Linux works with a manual daemon step ([below](#linux)). Windows isn't supported.
+- **[Claude Code](https://docs.claude.com/en/docs/claude-code)**, signed in with a claude.ai account (Pro, Max, Team or Enterprise). Channels are a research preview and don't work through Amazon Bedrock, Google Vertex AI or `claude -p`. Tested with Claude Code 2.1.333.
+- **[Bun](https://bun.sh)** 1.2 or newer: `curl -fsSL https://bun.sh/install | bash`
+- **[jq](https://jqlang.org)**: `brew install jq`
+- **git** and a **Discord account**.
 
-## 1. Discord bot setup
+## Set it up with Claude Code
 
-1. Open the [Discord Developer Portal](https://discord.com/developers/applications) and click **New Application**.
-2. Open the **Bot** tab. Click **Reset Token** and copy the token. Discord shows it only once. It becomes `DISCORD_BOT_TOKEN`.
-3. On the same **Bot** tab, find **Privileged Gateway Intents** and turn on **Message Content Intent**, then save. If you skip this, the bot still receives your thread messages but their text is empty, so your replies can't reach Claude.
-4. Open **OAuth2 → URL Generator**:
-   - Scopes: `bot`
-   - Bot permissions:
-     - View Channels
-     - Send Messages
-     - Send Messages in Threads
-     - Create Posts (shown as **Create Public Threads** in some versions of the portal)
-     - Read Message History
-     - Attach Files
-5. Open the generated URL and invite the bot to your server.
-6. In your server, create a **Forum** channel, for example `#claude-sessions`, and make sure the bot can see it. Use a private server, or a forum only you (and people you trust) can see. See [Security](#security).
-7. In Discord, turn on **User Settings → Advanced → Developer Mode**. Then:
-   - Right-click the forum channel → **Copy Channel ID**. This is `FORUM_CHANNEL_ID`.
-   - Right-click your own name (and anyone else who should be able to drive sessions) → **Copy User ID**. These go in `ALLOWED_USER_IDS`.
-
-## 2. Configure `.env`
+Claude can do most of this for you. Clone the repo, start Claude Code inside it, and paste this prompt:
 
 ```sh
+git clone <this-repo-url> claude-discord-bridge
+cd claude-discord-bridge
+claude
+```
+
+```text
+Set up this Discord bridge for me by following README.md.
+Walk me through the Discord steps (server, private forum channel, bot,
+invite, IDs) one at a time and wait for me to confirm each one.
+Don't ask me for the bot token: I'll paste it into .env myself.
+Then fill in the rest of .env, run scripts/setup.sh, fix anything it
+reports, and tell me how to start my first session.
+```
+
+The Discord part has to be clicked through by you, because Claude can't log in to Discord for you. Everything on your computer is handled by `scripts/setup.sh`, and `bun run doctor` checks your Discord setup and says exactly what's wrong.
+
+## Setup, step by step
+
+About 10 minutes. Steps 1–5 happen in Discord, and steps 6–8 in your terminal.
+
+### Step 1. Create a Discord server
+
+You need a server where you're the owner or an admin. A new one, just for this, is best.
+
+1. In Discord, click **+** (*Add a Server*) at the bottom of the server list.
+2. Choose **Create My Own** → **For me and my friends**.
+3. Name it (e.g. `claude`) and click **Create**.
+
+### Step 2. Create a private forum channel
+
+The bridge posts each session as a post in a **Forum** channel.
+
+1. Next to **TEXT CHANNELS** (or any category), click **+** (*Create Channel*).
+2. Choose **Forum** and name it `claude-sessions`.
+   - If **Forum** isn't offered, turn on Community for the server: **Server Settings → Enable Community**, then try again.
+3. Turn on **Private Channel** if anyone besides you is in the server, then click **Create Channel**.
+
+### Step 3. Create the bot
+
+1. Open the [Discord Developer Portal](https://discord.com/developers/applications) and click **New Application**. Name it (e.g. `claude-bridge`), accept the terms and click **Create**.
+2. Open the **Bot** tab.
+3. Click **Reset Token**, confirm, and copy the token. **Discord shows it only once.** Keep it somewhere safe for step 6, and never share it or paste it into a chat.
+4. On the same page, under **Privileged Gateway Intents**, turn on **Message Content Intent** and click **Save Changes**. Without it, your Discord replies arrive empty.
+5. Optional but recommended: stop strangers from adding your bot to their servers.
+   - Open the **Installation** tab and set **Install Link** to **None**. Save.
+   - Back on the **Bot** tab, turn off **Public Bot** and save.
+
+### Step 4. Invite the bot to your server
+
+1. In the Developer Portal, open **OAuth2** and scroll down to **OAuth2 URL Generator**.
+2. Under **Scopes**, tick **`bot`** and **`applications.commands`**.
+3. Under **Bot Permissions**, tick:
+   - View Channels
+   - Send Messages
+   - Send Messages in Threads
+   - Create Public Threads (shown as *Create Posts* in some versions)
+   - Read Message History
+   - Attach Files
+4. Make sure **Integration Type** is **Guild Install**, then copy the **Generated URL** at the bottom.
+5. Open the URL in your browser, pick your server from step 1, click **Continue** and then **Authorize**.
+6. If you made the forum private in step 2, let the bot in: right-click `#claude-sessions` → **Edit Channel → Permissions → Add members or roles**, pick the bot and click **Done**.
+
+### Step 5. Copy the IDs
+
+1. In Discord, open **User Settings → Advanced** and turn on **Developer Mode**.
+2. Right-click the `#claude-sessions` forum → **Copy Channel ID**. Save it as the forum channel ID.
+3. Click your own avatar or name → **Copy User ID**. Save it as your user ID. Do the same for anyone else you trust to drive your sessions (they must be in the server too).
+
+### Step 6. Get the code and fill in `.env`
+
+```sh
+git clone <this-repo-url> claude-discord-bridge
+cd claude-discord-bridge
 cp .env.example .env
 ```
 
-Edit `.env`:
+Open `.env` in an editor and fill it in:
 
 ```sh
-DISCORD_BOT_TOKEN=<your-bot-token>
-FORUM_CHANNEL_ID=<your-forum-channel-id>
-ALLOWED_USER_IDS=<your-discord-user-id>,<another-user-id>
+DISCORD_BOT_TOKEN=<the bot token from step 3>
+FORUM_CHANNEL_ID=<the forum channel ID from step 5>
+ALLOWED_USER_IDS=<your user ID>           # several IDs: comma-separated, no spaces
 BRIDGE_STATE_DIR=~/.claude-discord-bridge
 ```
 
 | Variable | Required | Meaning |
 |---|---|---|
-| `DISCORD_BOT_TOKEN` | yes | Bot token from step 1. |
-| `FORUM_CHANNEL_ID` | yes | The forum channel that receives session posts. The daemon won't start if this channel is missing or isn't a forum. |
-| `ALLOWED_USER_IDS` | yes | Comma-separated Discord user IDs. Only these users can send prompts or press permission buttons. You must list at least one. |
-| `BRIDGE_STATE_DIR` | no | State directory. Default: `~/.claude-discord-bridge`. It holds the unix socket `bridge.sock`, `sessions.json` and, under launchd, `daemon.log`. |
+| `DISCORD_BOT_TOKEN` | yes | The bot's token. Anyone with it controls the bot. |
+| `FORUM_CHANNEL_ID` | yes | The forum that gets one post per session. |
+| `ALLOWED_USER_IDS` | yes | Discord user IDs allowed to send prompts, press buttons and use the slash commands. Everyone else is ignored. |
+| `BRIDGE_STATE_DIR` | no | Where the daemon keeps its socket, state and log. Default `~/.claude-discord-bridge`. If you change it, also export it in the shell where you start sessions. |
 
-`.env` is listed in `.gitignore`. Never commit it, and never paste the token anywhere else. If the token leaks, click **Reset Token** in the portal.
+`.env` is in `.gitignore`, so it never gets committed.
 
-Only the daemon reads `.env`, because Bun loads `.env` from the directory it runs in. The hooks and the channel server run from your project directories and only read `BRIDGE_STATE_DIR` from their own environment. If you change `BRIDGE_STATE_DIR` from the default, you must also export it in the shell that runs `cc`.
-
-## 3. Install
+### Step 7. Run the setup script
 
 ```sh
-cd <path-to-this-repo>
-bun install
+scripts/setup.sh
 ```
 
-Claude Code keeps its configuration in `~/.claude` by default (user settings are in `~/.claude/settings.json`, user-scope MCP servers are in `~/.claude.json`). **If `CLAUDE_CONFIG_DIR` is set, both files are in that directory instead** (`$CLAUDE_CONFIG_DIR/settings.json`, `$CLAUDE_CONFIG_DIR/.claude.json`). Edit the copies Claude Code actually reads.
+It does everything on your computer and is safe to run again:
 
-### 3a. Register the channel MCP server (user scope)
+1. Installs the dependencies (`bun install`).
+2. Checks `.env`, then runs the **Discord doctor**: your token, the Message Content intent, the forum, the bot's permissions, your user IDs and the slash commands. Each problem is printed with how to fix it. You can run this check on its own anytime with `bun run doctor`.
+3. Registers the `discord-bridge` MCP server (the "channel") in your Claude Code user config.
+4. Adds three hooks to your Claude Code `settings.json`, after backing it up: `SessionStart`, `SessionEnd` and `PreToolUse` for `AskUserQuestion`. Your existing hooks are kept.
+5. Adds the status line tap that feeds `/usage`. If you already have a status line, it is wrapped and still shows exactly what it did; if not, you get a small one (`Opus · ctx 18% · 5h 42%`). Skip this with `--no-statusline`.
+6. Installs and starts the daemon as a launchd agent, so it runs at login and restarts if it crashes. Skip this with `--no-daemon`.
 
-The server must be named `discord-bridge`, because that name is what `bin/cc` loads.
-
-With the CLI (run it from the repo directory):
+**Using a separate Claude Code profile?** If you start Claude with `CLAUDE_CONFIG_DIR` set (for example a work profile in `~/.claude-work`), run setup with the same value so it edits that profile:
 
 ```sh
-claude mcp add discord-bridge -s user -e MCP_PROTOCOL_NEGOTIATION=legacy -- "$(which bun)" run "$PWD/src/channel/index.ts"
+CLAUDE_CONFIG_DIR=~/.claude-work scripts/setup.sh
 ```
 
-Or render `deploy/mcp-server.example.json` and merge its `mcpServers.discord-bridge` entry into the `mcpServers` object of your user config by hand:
+### Step 8. Start a session
+
+Sessions only connect to Discord when started through `bin/cc`, which loads the channel. Add an alias to `~/.zshrc` (or `~/.bashrc`):
 
 ```sh
-sed -e "s|__BUN_PATH__|$(which bun)|g" -e "s|__REPO_DIR__|$PWD|g" \
-  deploy/mcp-server.example.json > /tmp/discord-bridge-mcp.json
+alias ccd="/absolute/path/to/claude-discord-bridge/bin/cc"
+# with a separate profile:
+# alias ccd='CLAUDE_CONFIG_DIR=~/.claude-work /absolute/path/to/claude-discord-bridge/bin/cc'
 ```
 
-Run `claude mcp list` afterwards to check that `discord-bridge` is listed.
-
-### 3b. Merge the hooks into `settings.json`
-
-Render the hooks file with absolute paths:
+Open a new terminal, go to any project and run:
 
 ```sh
-sed -e "s|__BUN_PATH__|$(which bun)|g" -e "s|__REPO_DIR__|$PWD|g" \
-  deploy/hooks.example.json > /tmp/discord-bridge-hooks.json
+ccd            # also works: ccd --resume, ccd --continue, ccd --model opus
 ```
 
-Then merge it into your user `settings.json`. **Add the hooks as extra entries. Don't replace what's already there.** Other plugins often have `SessionStart` / `SessionEnd` hooks of their own, and each event's array can hold any number of entries.
+Claude Code asks you to confirm the **development channel** `server:discord-bridge`. Choose to load it; it asks on every launch while channels are a research preview. A post called `<project> · HH:MM` appears in `#claude-sessions`. Send a prompt in the terminal or in the post, and you're set.
 
-Before:
+<a id="linux"></a>
+**Linux:** setup can't install launchd there, so run `scripts/setup.sh --no-daemon` and then either keep `bun run daemon` running in a terminal, or use this systemd user unit (untested), saved as `~/.config/systemd/user/claude-discord-bridge.service`:
 
-```json
-{
-  "hooks": {
-    "SessionStart": [
-      {
-        "hooks": [
-          { "type": "command", "command": "some-other-plugin start" }
-        ]
-      }
-    ]
-  }
-}
+```ini
+[Unit]
+Description=claude-discord-bridge daemon
+
+[Service]
+WorkingDirectory=/absolute/path/to/claude-discord-bridge
+ExecStart=/absolute/path/to/bun run src/daemon/index.ts
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target
 ```
-
-After:
-
-```json
-{
-  "hooks": {
-    "SessionStart": [
-      {
-        "hooks": [
-          { "type": "command", "command": "some-other-plugin start" }
-        ]
-      },
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "/path/to/bun run /path/to/claude-discord-bridge/src/hooks/register.ts start",
-            "timeout": 5
-          }
-        ]
-      }
-    ],
-    "SessionEnd": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "/path/to/bun run /path/to/claude-discord-bridge/src/hooks/register.ts end",
-            "timeout": 5
-          }
-        ]
-      }
-    ],
-    "PreToolUse": [
-      {
-        "matcher": "AskUserQuestion",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "/path/to/bun run /path/to/claude-discord-bridge/src/hooks/ask.ts",
-            "timeout": 1500
-          }
-        ]
-      }
-    ]
-  }
-}
-```
-
-If you have `jq`, this does the same append. Back up the file first:
 
 ```sh
-SETTINGS="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json"
-cp "$SETTINGS" "$SETTINGS.bak"
-jq -s '.[0] as $s | .[1].hooks as $h
-  | $s | .hooks.SessionStart = ((.hooks.SessionStart // []) + $h.SessionStart)
-       | .hooks.SessionEnd   = ((.hooks.SessionEnd   // []) + $h.SessionEnd)
-       | .hooks.PreToolUse   = ((.hooks.PreToolUse   // []) + $h.PreToolUse)' \
-  "$SETTINGS.bak" /tmp/discord-bridge-hooks.json > "$SETTINGS"
+systemctl --user daemon-reload && systemctl --user enable --now claude-discord-bridge
 ```
 
-The session hook script always exits 0 and gives up after 500 ms. If the daemon isn't running, sessions start as usual with no delay.
+## Using it
 
-The `AskUserQuestion` hook (`src/hooks/ask.ts`) prints nothing unless the question was answered in Discord, so Claude Code shows its usual terminal dialog whenever the daemon is down or you're at the terminal. It waits at most 20 minutes (`BRIDGE_ASK_WAIT_MS`); keep the hook's `timeout` above that.
+### What the post shows
 
-### 3c. The `cc` launcher
+| In the post | Meaning |
+|---|---|
+| `🟢 Session started in project` | A new session. On a long resumed session, only the last 3 prompts are posted (`⏪ Earlier history not shown`). |
+| **🧑 You** / **💬 You (Discord)** | A prompt you typed in the terminal / in Discord. |
+| **🤖 Claude** | Claude's reply. Tables are reformatted so they read well on a phone. |
+| `💻 Bash`, `📄 Read`, `✏️ Edit` … | Tool calls, with a short result (`↳ 42 lines`). Long output is attached as a file. |
+| `-# ↳ 🤖 description · tool` | A tool call made by a subagent; `✅ agent finished` follows with its report. |
+| `✻ Pondering… (1m 12s · Bash)` | Claude is working. It disappears when the turn ends; long turns leave `✻ Pondered for 3m 5s`. |
+| `🔐 Permission needed` | Press **Allow** or **Deny**. The terminal prompt stays open too, and whichever answer comes first wins. |
+| `🗳️ question` | Claude asked you something: pick an option, type your own answer in the post, or press **Answer in terminal**. |
+| `🔁 Switched to session` | You ran `/resume` or `/clear` inside the session; the same post continues. |
+| `🔴 Session ended` / `🔌 Session disconnected` | Claude Code exited. |
 
-`bin/cc` runs `claude --dangerously-load-development-channels server:discord-bridge "$@"` with `MCP_PROTOCOL_NEGOTIATION=legacy` exported. Any extra arguments are passed through, so `cc --resume` and `cc --model ...` work.
+Claude's questions are only sent to Discord when your latest prompt came from Discord. If you're typing in the terminal, they stay in the terminal.
 
-Make it available as `cc`:
+Deleting a post doesn't touch the session. If the session is still running, the bridge opens a new post and carries on.
+
+### Slash commands
+
+Type `/` in Discord and pick the bridge's commands from the menu. Only you see the replies.
+
+| Command | Where | What it does |
+|---|---|---|
+| `/usage` | anywhere | Plan limits (5-hour and 7-day, with reset times), and inside a post that session's model, context and cost. |
+| `/status` | in a post | What that session is doing right now. |
+| `/sessions` | anywhere | Every live session, with links to the posts. |
+| `/skill name args` | in a post | Asks Claude to run one of that session's skills or custom commands; `name` autocompletes. |
+
+Claude Code's built-in commands (`/compact`, `/clear`, `/model` …) can't be run from Discord, because Claude Code doesn't accept slash commands in channel messages. Type those in the terminal.
+
+## Updating and uninstalling
+
+**Update:**
 
 ```sh
-# in ~/.zshrc or ~/.bashrc
-alias cc="<path-to-this-repo>/bin/cc"
+git pull && scripts/setup.sh
 ```
 
-`cc` is also the name of the system C compiler. An interactive alias only affects your shell, but if you symlink `bin/cc` into a directory early on your `PATH` instead, build tools that call `cc` will break. If that's a risk on your machine, use a different alias name.
+The script restarts the daemon. Running sessions reconnect on their own; to pick up changes to the channel or hooks, restart a session with `ccd --continue`.
 
-Each time you run `cc`, Claude Code shows the development-channel consent dialog. Accept it.
-
-## 4. Running the daemon
-
-### Manually
+**Uninstall:**
 
 ```sh
-cd <path-to-this-repo>
-bun run daemon
+scripts/setup.sh --uninstall
 ```
 
-Logs go to stderr. Press Ctrl-C to stop it. The daemon saves its state before it exits.
-
-### With launchd (macOS)
-
-`deploy/com.claude-discord-bridge.daemon.plist` runs the daemon at login and restarts it if it exits. Run these commands from the repo directory to render it into `~/Library/LaunchAgents` and load it:
-
-```sh
-mkdir -p -m 700 ~/.claude-discord-bridge
-sed -e "s|__BUN_PATH__|$(which bun)|g" -e "s|__REPO_DIR__|$PWD|g" -e "s|__HOME__|$HOME|g" \
-  deploy/com.claude-discord-bridge.daemon.plist \
-  > ~/Library/LaunchAgents/com.claude-discord-bridge.daemon.plist
-
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.claude-discord-bridge.daemon.plist
-```
-
-Under launchd, the daemon reads the token from `<repo>/.env`, because the plist sets the repo as its working directory. The plist also sets `BRIDGE_STATE_DIR` to `~/.claude-discord-bridge`.
-
-- **Logs:** `~/.claude-discord-bridge/daemon.log`. Both stdout and stderr go there.
-- **Restart** (for example, after a `git pull` or a `.env` change):
-
-  ```sh
-  launchctl kickstart -k gui/$(id -u)/com.claude-discord-bridge.daemon
-  ```
-
-- **Uninstall:**
-
-  ```sh
-  launchctl bootout gui/$(id -u)/com.claude-discord-bridge.daemon
-  rm ~/Library/LaunchAgents/com.claude-discord-bridge.daemon.plist
-  ```
-
-Only one daemon can run per state directory. Stop the launchd job before you run `bun run daemon` by hand.
-
-## 5. Using it
-
-1. Make sure the daemon is running.
-2. In a terminal, run `cc` in a project directory and accept the consent dialog.
-3. A new forum post named `<project-dir> · HH:MM` appears, starting with `🟢 Session started in <project-dir>`.
-4. Work in the terminal as usual. The post mirrors the session:
-   - your prompts appear as **🧑 You**
-   - Claude's text appears as **🤖 Claude**
-   - tool calls appear with 🔧
-   - tool results appear as `↳ result`. Results longer than 1500 characters are cut short, and the full output is attached as `tool-result-<id>.txt`.
-5. Reply in the post to send Claude a prompt. Claude gets it as a channel message and answers in its normal response, which is mirrored like everything else.
-6. When Claude asks you a multiple-choice question (`AskUserQuestion`) and your latest prompt came from Discord, the question is asked in the post: buttons for each option (a menu for multi-select), **Answer in terminal** to hand it back, or type your own answer in the thread. Claude Code then skips its terminal dialog. If your latest prompt was typed in the terminal, the question appears only in the terminal, as usual. While the question waits on Discord, the terminal shows the hook running and has no dialog.
-7. When Claude asks for permission to use a tool, the post gets a `🔐 Permission needed: <tool>` message with **Allow** / **Deny** buttons. The terminal prompt is still there too, and whichever answer arrives first is the one that counts. Once a button is used, the message is labelled `✅ Allowed by <name>` or `❌ Denied by <name>`. If the session ends first, it's labelled `⌛ Expired`. If you answer in the terminal, the buttons are not removed. A later click still adds the `✅`/`❌` label and sends a verdict, but Claude Code has already applied your terminal answer and should ignore it.
-8. Subagents: each tool call a subagent makes appears as a grey `↳ 🤖 <description> · <tool>` line, and when it finishes the post gets `✅ <agent> finished · <description> · <duration>` followed by its report. The status line counts running subagents and stays up until they finish.
-9. Slash commands (registered in the forum's server when the daemon starts):
-   - `/skill name:<skill> args:<text>` inside a session's post asks Claude to run one of that session's skills or custom commands. The name autocompletes from the skills Claude Code listed for that session.
-   - `/status` inside a post shows what that session is doing; `/sessions` lists every live session with a link to its post.
-   - `/usage` shows your plan's 5-hour and 7-day limits with reset times, plus the current session's model, context and cost. It reads what Claude Code gives the status line, so your status line script must save its stdin JSON to `~/.claude-discord-bridge/status/<session_id>.json`:
-     ```sh
-     input=$(cat)
-     sid=$(printf '%s' "$input" | jq -r '.session_id // empty')
-     [ -n "$sid" ] && { d="$HOME/.claude-discord-bridge/status"; mkdir -p "$d" && printf '%s' "$input" > "$d/$sid.json.tmp" && mv -f "$d/$sid.json.tmp" "$d/$sid.json"; } 2>/dev/null
-     ```
-   - Built-in CLI commands such as `/compact`, `/clear` or `/model` can't be run from Discord: Claude Code doesn't process slash commands in channel messages.
-10. When the session ends, the post gets `🔴 Session ended`. If the session's channel connection drops without a clean end, it gets `🔌 Session disconnected` instead.
-
-Other status messages:
-
-- `🟢 Session resumed`: `cc --resume` / `cc --continue` reuses the post for that session.
-- `🟢 Bridge reconnected`: the daemon restarted while this session was running.
-- `⚠️ This session isn't connected; message not delivered.`: you replied in a post whose session isn't connected. This notice is posted at most once a minute per post.
-
-## Architecture
-
-```
-  terminal: cc  ──►  claude (Claude Code process, pid P)
-                       │                         │
-       SessionStart /  │                         │ spawns (stdio MCP)
-       SessionEnd hook │                         ▼
-                       ▼               channel MCP server  (src/channel)
-          src/hooks/register.ts          - capabilities: claude/channel,
-          {session_id, transcript_path,    claude/channel/permission
-           cwd, claude_pid: P}           - no tools
-                       │                 - channel_hello {claude_pid: P}
-                       │                         │  (reconnects with backoff,
-                       │                         │   buffers while daemon down)
-                       ▼                         ▼
-        ┌──────────── unix socket: $BRIDGE_STATE_DIR/bridge.sock ───────────┐
-        │                (state dir 0700, socket 0600, NDJSON)              │
-        │                                                                   │
-        │  daemon (src/daemon)                                              │
-        │   registry: hook(P) + channel_hello(P)  ──►  session joined       │
-        │   tailer:   transcript .jsonl ─► parse ─► render ─► send queue    │
-        │             (per-post rate limit, 2000-char chunks, retries)      │
-        │   sessions.json: session→post map, live hooks, transcript offsets │
-        └──────────────────────────────┬────────────────────────────────────┘
-                                       │ one gateway connection (discord.js)
-                                       ▼
-                    Discord forum channel ── one post (thread) per session
-```
-
-- **Session registration and PID join.** The `SessionStart` hook sends `hook_session_start` with the session id, transcript path, cwd and the Claude Code process id, which it finds by walking up `ps` parents. The channel server sends `channel_hello` with the same Claude pid. The daemon pairs the two by pid, and a session goes live only when both have arrived. That's why plain `claude` sessions get no post: their hook fires, but no channel ever says hello. (`CLAUDE_BRIDGE_PID` overrides pid discovery if the parent walk picks the wrong process.)
-- **Transcript mirror.** When a session goes live, the daemon creates a forum post and tails the session's transcript JSONL. Each line is parsed into prompt, assistant text, tool call and tool result events, then rendered as Discord markdown. Rendering neutralises `@everyone`, `@here` and user mentions. Rendered messages go through a per-post send queue. The queue allows 4 messages per 5 seconds per post, merges consecutive text messages up to 2000 characters, and retries on rate limits.
-- **Discord → session.** A message in a post from an allowlisted user is sent to that session's channel server. The channel server passes it to Claude Code as a `notifications/claude/channel` event.
-- **Echo suppression.** Claude Code writes injected prompts to the transcript as `<channel …>` messages, so the tailer sees each Discord prompt again. The daemon remembers what it injected, and for 60 seconds it skips a matching transcript prompt instead of reposting it. Your Discord message appears in the post only once, as the message you wrote.
-- **Permission relay.** Claude Code sends `notifications/claude/channel/permission_request` to the channel server, which forwards it to the daemon. The daemon waits for the post's queue to drain so the prompt appears after the tool call it refers to. Then it posts `🔐 Permission needed` with Allow/Deny buttons. A click from an allowlisted user becomes a `permission_verdict`, which the channel server passes back to Claude Code as `notifications/claude/channel/permission`. The terminal prompt stays open the whole time.
-- **Restart recovery.** The daemon keeps `$BRIDGE_STATE_DIR/sessions.json` (written atomically, mode 0600). It holds the session → post mapping, the hook registrations of live sessions and each session's transcript byte offset. On startup, the daemon drops entries whose Claude pid is no longer running. When a surviving session's channel server reconnects, the daemon reuses its post, posts `🟢 Bridge reconnected`, and resumes tailing from the saved offset. Lines written while the daemon was down are posted once.
+This removes the MCP server, the hooks, the launchd agent and the status line tap (your previous status line comes back). `settings.json` is backed up first. It leaves `.env` and `~/.claude-discord-bridge`, so delete those yourself if you want them gone. Then delete the bot in the Developer Portal.
 
 ## Security
 
-- **The allowlist is the only gate.** Anyone whose Discord user ID is in `ALLOWED_USER_IDS` can send prompts to an agent that has shell access on your machine, and can approve its tool use. Only list IDs you would trust with your terminal.
-- **Full transcripts are posted to Discord.** That includes code, file contents, command output and anything secret that shows up in them (keys in `.env` files Claude reads, tokens in command output, and so on). Discord stores all of it.
-- **Keep the server private.** Use a server, or at least a forum channel, that only you and your allowlisted users can see. Everyone who can read the forum can read every session.
-- Messages and button clicks from users who aren't allowlisted are ignored and logged. Button clicks get an ephemeral "You're not allowed to answer this."
-- The local socket sits in a `0700` state directory, so only your user account can talk to the daemon.
+- **The allowlist is the only gate.** Anyone in `ALLOWED_USER_IDS` can prompt an agent that has shell access to your computer and approve its tool use. Only list people you'd hand your unlocked laptop to. Everyone else is ignored: their messages are dropped, and their button clicks and commands are refused.
+- **Everything is posted to Discord.** That includes code, file contents, command output and any secrets in them (keys in files Claude reads, tokens printed by commands). Discord stores it all. Keep the forum private: anyone who can read it can read every session. `bun run doctor` warns when the forum is visible to `@everyone`.
+- **Guard the bot token.** It lives only in `.env` (mode 600). If it leaks, click **Reset Token** in the Developer Portal and update `.env`.
+- **Nothing goes through your Claude account.** The bot, the daemon and the socket all run on your computer. Someone else signed in to the same Claude account doesn't get access to your sessions or your Discord bridge.
+- **Local access.** The daemon's socket and state are readable only by your user account (`0700` directory, `0600` socket).
 
 ## Limitations
 
-- **You can't interrupt from Discord.** Discord has nothing equivalent to pressing Esc. A message sent while Claude is busy waits until the next turn.
-- **Sessions must be started with `cc`.** A plain `claude` session doesn't load the channel. Its hook still registers with the daemon, but no channel server joins, so no post is created.
-- **Start the daemon before your sessions.** A session started while the daemon was down never reached the daemon through its hook, so it gets no post even after the daemon comes up. Sessions that were already registered survive a daemon restart.
-- **Messages sent while the daemon is down are lost.** The daemon doesn't replay Discord history on startup.
-- **The transcript format isn't documented.** The mirror parses Claude Code's transcript JSONL, so a Claude Code update could break or degrade it.
-- **Research-preview flags may change.** `--dangerously-load-development-channels`, the channel capabilities and the consent dialog are all part of a research preview.
-- **Discord limits apply.** Messages are split at 2000 characters, with code fences reopened in each part. Each post is rate-limited, so a very chatty session can fall behind the terminal for a while.
+- **You can't interrupt from Discord.** There's no equivalent of pressing Esc. A message sent while Claude is busy waits for the next turn.
+- **Built-in slash commands only work in the terminal.** See [Slash commands](#slash-commands).
+- **Only sessions started with `ccd` (`bin/cc`) are bridged.** A plain `claude` session has no channel, so it gets no post.
+- **Start the daemon before your sessions.** A session started while the daemon was down never registered, so it gets no post until you restart it. Sessions already registered survive a daemon restart.
+- **The consent prompt appears on every launch.** That's how Claude Code's research-preview channels work.
+- **It depends on undocumented formats.** The mirror reads Claude Code's transcript files, so a Claude Code update can break or degrade it.
+- **Discord limits apply.** Long messages are split at 2000 characters, and a very chatty session can fall a few seconds behind the terminal.
 
 ## Troubleshooting
 
+Start with:
+
+```sh
+bun run doctor                                 # checks the Discord side
+tail -f ~/.claude-discord-bridge/daemon.log    # the daemon's log
+```
+
 **No post appears when I start a session.**
-1. Is the daemon running? Check `~/.claude-discord-bridge/daemon.log` (launchd) or the terminal running `bun run daemon`. You should see `connected to Discord; forum …` and `listening on …/bridge.sock`.
-2. Are the hooks merged into the `settings.json` Claude Code actually reads? Check `CLAUDE_CONFIG_DIR`. Are both `__BUN_PATH__` and `__REPO_DIR__` replaced with absolute paths?
-3. Did you start the session with `cc` and accept the consent dialog?
-4. Is `discord-bridge` in `claude mcp list`, at user scope?
-5. Look for `session … joined (pid …)` in the daemon log. If it's missing, run with hook debugging on:
-
-   ```sh
-   BRIDGE_DEBUG=1 cc --debug
-   ```
-
-   With `BRIDGE_DEBUG` set, the hook writes its errors (for example, a failed socket connect) to stderr. To log the channel server to a file, set `BRIDGE_CHANNEL_LOG=/tmp/discord-bridge-channel.log` in the environment `cc` runs in. Without it, the channel server logs to stderr, which Claude Code shows in its MCP debug output.
-
-**The bot sees my messages as empty / my replies have no text.**
-Turn on **Message Content Intent** under **Bot → Privileged Gateway Intents** in the Developer Portal, then restart the daemon.
+1. Is the daemon running? The log should show `connected to Discord` and `listening on …/bridge.sock`. Restart it with `launchctl kickstart -k gui/$(id -u)/com.claude-discord-bridge.daemon`.
+2. Did you start with `ccd`, and did you accept the development channel prompt?
+3. Was setup run for the Claude Code profile you're using? Check `claude mcp list` (with the same `CLAUDE_CONFIG_DIR`) for `discord-bridge`.
+4. The log should show `session … joined`. If it doesn't, start with `BRIDGE_DEBUG=1 ccd --debug` to see hook errors.
 
 **My replies in Discord don't reach Claude.**
-- Is your user ID in `ALLOWED_USER_IDS`? The daemon log shows `ignoring message from non-allowlisted user …`.
-- If the bot answers `⚠️ This session isn't connected; message not delivered.`, the session ended, was started without `cc`, or its channel hasn't reconnected yet.
-- If Claude is in the middle of a turn, the message waits until the next turn.
+- `⚠️ This session isn't connected`: the session ended, or wasn't started with `ccd`.
+- The log says `ignoring message from non-allowlisted user`: add your ID to `ALLOWED_USER_IDS` and restart the daemon.
+- Replies arrive empty: turn on **Message Content Intent** (step 3) and restart the daemon.
+- Claude is mid-turn: the message waits for the next turn.
 
-**Permission buttons never show up.**
-- The session must be started with `cc`. Only a loaded channel receives permission requests.
-- The request waits (up to 10 seconds) for the post's queue to drain before the buttons are posted, so they can lag behind the terminal.
-- If the buttons say `⌛ Expired`, the session ended or disconnected before anyone answered.
-- Clicks from users who aren't allowlisted are rejected.
+**The slash commands don't show up.**
+Re-invite the bot with the `applications.commands` scope (step 4), restart the daemon, then restart the Discord app.
 
-**`daemon already running: …/bridge.sock is accepting connections`.**
-Another daemon is using the same state directory, usually the launchd job. Use that one, or stop it (`launchctl bootout gui/$(id -u)/com.claude-discord-bridge.daemon`) before you start another. If the message says `refusing to replace non-socket file`, a regular file is sitting at the socket path. Remove it.
+**`/usage` says there's no data yet.**
+It needs the status line tap (setup step 5) and a session that has drawn its status line at least once.
 
-**The daemon exits at startup with `FORUM_CHANNEL_ID … was not found` or `… is not a forum channel`.**
-Copy the ID of the forum channel itself, not of a post inside it. Also check that the bot was invited with View Channels access to that forum.
+**`daemon already running`.**
+Another daemon, usually the launchd one, is using the same state directory. Use it, or stop it with `launchctl bootout gui/$(id -u)/com.claude-discord-bridge.daemon`.
 
-**`Missing required environment variable …` / `ALLOWED_USER_IDS must list at least one Discord user id`.**
-The daemon didn't find `.env`. Run it from the repo directory, or check `WorkingDirectory` in the rendered plist.
+**The `AskUserQuestion` dialog doesn't appear in the terminal.**
+While a question is waiting in Discord, the terminal shows the hook running. Answer it in the post, or press **Answer in terminal** there to get the normal dialog back.
+
+## How it works
+
+```
+  terminal: ccd ──► claude (Claude Code, pid P)
+                     │                          │ starts (stdio MCP)
+     SessionStart /  │                          ▼
+     SessionEnd /    │              channel server (src/channel)
+     AskUserQuestion │                claude/channel + claude/channel/permission
+     hooks           │                no tools; reconnects if the daemon restarts
+                     ▼                          │
+      ┌──────── unix socket  ~/.claude-discord-bridge/bridge.sock ────────┐
+      │  daemon (src/daemon)                                              │
+      │   pairs hook + channel by Claude's pid  ─►  session goes live     │
+      │   tails the transcript .jsonl ─► render ─► rate-limited queue     │
+      │   watches subagent transcripts and the status line snapshots      │
+      └──────────────────────────────┬────────────────────────────────────┘
+                                     │ one Discord gateway connection
+                                     ▼
+                   Discord forum ── one post per session
+```
+
+- **Hooks** (`src/hooks/register.ts`) tell the daemon when a session starts or ends, and where its transcript is. The **channel server** (`src/channel/`) is an MCP server Claude Code starts for each session; it delivers your Discord messages as prompts and relays permission requests. The daemon pairs the two by the Claude Code process id.
+- **Mirror.** The daemon tails the session's transcript file and renders each line for Discord. It doesn't need Claude to cooperate: whatever the terminal shows, the post shows.
+- **Questions** (`src/hooks/ask.ts`) are a `PreToolUse` hook: when you answer in Discord, it hands the answer to Claude Code, which then skips its terminal dialog. If the daemon is down or you're at the terminal, it does nothing.
+- **Restarts.** The daemon saves `sessions.json` (the session → post mapping and how far each transcript was read) and resumes where it left off.
 
 ## Development
 
 ```sh
-bun test           # unit tests and an in-process end-to-end seam test (no Discord)
+bun test           # unit tests and an end-to-end test against a fake Discord
 bunx tsc --noEmit  # typecheck
+bun run doctor     # check a real Discord setup
 ```
 
-For the checks against real Discord, see [`docs/e2e-checklist.md`](docs/e2e-checklist.md).
+[`docs/e2e-checklist.md`](docs/e2e-checklist.md) has the manual checks against real Discord.

@@ -17,10 +17,10 @@ describe("parseSkillListing", () => {
   test("reads plugin-namespaced names, descriptions and HTML entities", () => {
     expect(
       parseSkillListing(
-        "- harness:decide: Record a decision\n- self-review: Review &lt;your&gt; diff\n- ship-local (ship): Ship it\n- bare\nnot a skill line",
+        "- acme:decide: Record a decision\n- self-review: Review &lt;your&gt; diff\n- ship-local (ship): Ship it\n- bare\nnot a skill line",
       ),
     ).toEqual([
-      { name: "harness:decide", description: "Record a decision" },
+      { name: "acme:decide", description: "Record a decision" },
       { name: "self-review", description: "Review <your> diff" },
       { name: "ship-local", description: "(/ship) Ship it" },
       { name: "bare", description: "" },

@@ -21,7 +21,7 @@ const toolUse = (name: string, input: unknown, ts: string) =>
 const text = (t: string, ts: string) =>
   line({ type: "assistant", timestamp: ts, message: { role: "assistant", content: [{ type: "text", text: t }] } });
 const meta = (id: string, finished: boolean, description = "review the diff") =>
-  writeFileSync(join(dir, `agent-${id}.meta.json`), JSON.stringify({ agentType: "harness:harness-verifier", description, finished }));
+  writeFileSync(join(dir, `agent-${id}.meta.json`), JSON.stringify({ agentType: "acme:code-verifier", description, finished }));
 
 async function waitFor(cond: () => boolean, ms = 3000) {
   const end = Date.now() + ms;
@@ -72,7 +72,7 @@ describe("SubagentWatcher", () => {
     await waitFor(() => h.finished.length === 1);
     expect(h.finished[0]).toMatchObject({
       agentId: "new",
-      agentType: "harness-verifier",
+      agentType: "code-verifier",
       description: "review the diff",
       report: "**PASS**",
       firstAt: Date.parse("2026-01-01T00:00:00Z"),

@@ -677,7 +677,7 @@ describe("Bridge slash commands", () => {
     await waitFor(() => port.text(threadId).includes("Hello from the channel"));
     appendFileSync(
       path,
-      JSON.stringify({ type: "attachment", attachment: { type: "skill_listing", content: "- self-review: Review the diff\n- harness:plan: Plan" } }) +
+      JSON.stringify({ type: "attachment", attachment: { type: "skill_listing", content: "- self-review: Review the diff\n- acme:plan: Plan" } }) +
         "\n",
     );
 
@@ -731,7 +731,7 @@ describe("Bridge subagents", () => {
     const sub = join(dir, "sess-a", "subagents");
     mkdirSync(sub, { recursive: true });
     const metaPath = join(sub, "agent-x1.meta.json");
-    writeFileSync(metaPath, JSON.stringify({ agentType: "harness:harness-verifier", description: "Verify P1", finished: false }));
+    writeFileSync(metaPath, JSON.stringify({ agentType: "acme:code-verifier", description: "Verify P1", finished: false }));
     const tool = (name: string, input: unknown, ts: string) =>
       JSON.stringify({
         isSidechain: true,
@@ -743,8 +743,8 @@ describe("Bridge subagents", () => {
     await waitFor(() => port.text(threadId).includes("-# ↳ 🤖 *Verify P1* · 📄 **Read** `/a/b.ts`"));
 
     appendFileSync(join(sub, "agent-x1.jsonl"), tool("SubagentHandback", { message: "Verdict: PASS" }, "2026-01-01T00:01:30Z"));
-    writeFileSync(metaPath, JSON.stringify({ agentType: "harness:harness-verifier", description: "Verify P1", finished: true }));
-    await waitFor(() => port.text(threadId).includes("**✅ harness-verifier finished** · Verify P1 · 1m 30s\nVerdict: PASS"));
+    writeFileSync(metaPath, JSON.stringify({ agentType: "acme:code-verifier", description: "Verify P1", finished: true }));
+    await waitFor(() => port.text(threadId).includes("**✅ code-verifier finished** · Verify P1 · 1m 30s\nVerdict: PASS"));
   });
 });
 

@@ -6,7 +6,9 @@
   "scripts": {
     "test": "bun test",
     "typecheck": "tsc --noEmit",
-    "daemon": "bun run src/daemon/index.ts"
+    "daemon": "bun run src/daemon/index.ts",
+    "doctor": "bun run src/tools/doctor.ts",
+    "setup": "scripts/setup.sh"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.0",
